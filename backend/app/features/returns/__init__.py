@@ -1,1 +1,1 @@
-"""Module 13.5 SKU returns, cohorts, and isolated competitor datasets."""
+"""Returns, physical-product SKU mapping, and QA inspection workflow."""

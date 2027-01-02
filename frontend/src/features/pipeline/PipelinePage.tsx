@@ -21,7 +21,7 @@ type JobDetail = {
 export function PipelinePage() {
   const completeness = useApi<Completeness>("/v1/sentiment/pipeline/completeness");
   const threshold = useApi<{ tau: number }>("/v1/sentiment/pipeline/threshold");
-  const items = useApi<{ items: FeedbackItem[] }>("/v1/feedback/items");
+  const items = useApi<{ items: FeedbackItem[] }>("/v1/feedback/items?dataset_type=owned");
   const [tau, setTau] = useState("");
   const [job, setJob] = useState<JobDetail | null>(null);
   const [llmHealth, setLlmHealth] = useState<LlmHealth | null>(null);

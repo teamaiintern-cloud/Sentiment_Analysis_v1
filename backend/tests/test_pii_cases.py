@@ -124,6 +124,13 @@ def test_named_roads_housing_addresses_and_south_asian_names_redacted_while_citi
     )
     assert r7.redacted_text == "Call [PERSON_1] at [PHONE_1] or email [EMAIL_1] about [ORDER_ID_1]"
 
+    spoken = _assert_clean(
+        "I am [PERSON_1] and I'm calling about order number 123456.",
+        ["123456"],
+    )
+    assert "[ORDER_ID_1]" in spoken.redacted_text
+    assert "FR40401" in redact_text("The FR40401 refrigerator arrived yesterday.").redacted_text
+
     r8 = _assert_clean(
         "Send refund to Bilal, (0333-1234567), Tariq road branch",
         ["Bilal", "0333-1234567", "Tariq road"],

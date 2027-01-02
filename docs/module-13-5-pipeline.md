@@ -1,19 +1,21 @@
-# Module 13.5 — Multi-Brand Catalog, Intelligent Product/Service Resolution, Returns & Isolated Competitor Benchmark (`CH-I08`)
+# Module 13.5 — Multi-Brand Catalog, Intelligent Product/Service Resolution & Isolated Competitor Benchmark
 
-This guide documents the complete, production architecture of **Module 13.5** across PostgreSQL (Supabase), FastAPI (`backend/app/features/catalog/` and `backend/app/features/returns/`), Module 14 sentiment integration, and the React + Vite frontend.
+This guide documents the complete, production architecture of **Module 13.5** across PostgreSQL (Supabase), FastAPI (`backend/app/features/catalog/` and `backend/app/features/competitors/`), Module 14 sentiment integration, and the React + Vite frontend.
+
+Returns, order cohorts, and QA tasks are no longer part of this module. Product catalog, feedback resolution, and competitor isolation remain.
 
 ---
 
 ## 1. End-to-End Architecture
 
-Real-world feedback arrives on a random, mixed basis: pure service complaints (delivery, billing, support), single-product reviews, multi-product reviews spanning multiple items from the same or different brands, verified physical return records, and rival competitor datasets. Module 13.5 classifies and resolves every record deterministically without polluting product analytics or leaking competitor metrics into owned totals.
+Real-world feedback arrives on a random, mixed basis: pure service complaints (delivery, billing, support), single-product reviews, multi-product reviews spanning multiple items from the same or different brands, and rival competitor datasets. Module 13.5 classifies and resolves every record deterministically without polluting product analytics or leaking competitor metrics into owned totals.
 
 ### Architecture Flow (Mermaid)
 
 ```mermaid
 flowchart TD
-    IN["Random Mixed Ingestion\nDirect Text · CSV · JSON · Returns · Competitor"] --> DISK["Local Disk Archive\nbackend/storage/uploads/ (CSV/JSON only)"]
-    IN --> AXIS["3-Axis Classification\ndataset_type (owned|competitor)\nrecord_type (feedback|return)\ncompetitor_name"]
+    IN["Random Mixed Ingestion\nDirect Text · CSV · JSON · Competitor"] --> DISK["Local Disk Archive\nbackend/storage/uploads/ (CSV/JSON only)"]
+    IN --> AXIS["3-Axis Classification\ndataset_type (owned|competitor)\nrecord_type (feedback)\ncompetitor_name"]
     AXIS --> PII["Module 13.4\nPresidio + spaCy + Regex PII Redaction\n& Encrypted PII Vault"]
     PII --> TRANS["Module 13.2\nlangdetect (seed=0)\nEnglish Bypass / Non-EN Translation"]
     TRANS --> S1["Stage 1: Explicit Multi-SKU Parsing\nproduct_sku / product_skus (conf=1.0)"]
@@ -24,16 +26,14 @@ flowchart TD
     BIND --> S4["Stage 4: Deterministic offering_type\nphysical_product | service | mixed | general_brand"]
 
     S4 --> ROLLUP["Owned Multi-Brand Catalog Rollup\nOffering -> Category -> Brand -> SKU -> Feedbacks"]
-    S4 --> RET["Deterministic Returns & Cohorts Engine\n100.0 * distinct_returned_orders / eligible_orders\nNULL -> Unavailable (never 0%)"]
-    RET --> QA["Traceable QA Follow-Up Tasks\nSKU + defect_code + severity + verified rate + redacted quotes"]
-    S4 --> COMP["Hard Isolation Wall: dataset_type='competitor'\nAligned Benchmark (n_owned vs n_competitor)\ncompetitor_return_rate = null"]
+    S4 --> COMP["Hard Isolation Wall: dataset_type='competitor'\nAligned Benchmark (n_owned vs n_competitor)"]
 ```
 
 ### ASCII Overview
 
 ```text
 +------------------------------------------------------------------------------+
-| INPUTS: Direct Text | CSV/JSON (local disk) | Returns/Cohorts | Competitors  |
+| INPUTS: Direct Text | CSV/JSON (local disk) | Competitors                    |
 +--------------------------------------+---------------------------------------+
                                        v
 +------------------------------------------------------------------------------+
@@ -50,15 +50,15 @@ flowchart TD
 |  - Stage 3: Merge LLM mentioned_products, product_ref, inferred_defect_code  |
 |  - Bind each aspect_label clause -> its specific sku_id                      |
 |  - Stage 4: Classify offering_type (physical_product|service|mixed|brand)    |
-+-------+------------------------------+------------------------------+--------+
-        | (owned)                      | (owned returns)              | (competitor)
-        v                              v                              v
-+---------------+           +---------------------+        +-------------------+
-| Multi-Brand   |           | Order Cohorts +     |        | Isolated Competitor
-| Catalog Rollup|           | Idempotent Returns  |        | Benchmark Engine  |
-| Cat>Brand>SKU |           | -> SQL Return Rate  |        | n_owned vs n_comp |
-| + Map Unmapped|           | -> QA Follow-Up     |        | rate = null       |
-+---------------+           +---------------------+        +-------------------+
++-------+------------------------------------------------------+---------------+
+        | (owned)                                              | (competitor)
+        v                                                      v
++---------------+                                   +-------------------+
+| Multi-Brand   |                                   | Isolated Competitor
+| Catalog Rollup|                                   | Benchmark Engine  |
+| Cat>Brand>SKU |                                   | n_owned vs n_comp |
+| + Map Unmapped|                                   |                   |
++---------------+                                   +-------------------+
 ```
 
 ---
@@ -69,16 +69,16 @@ Every row in `feedback_items` carries three orthogonal, explicit dimensions:
 
 | Axis | Column | Allowed Values | Default | Purpose |
 |---|---|---|---|---|
-| **Ownership** | `dataset_type` | `owned`, `competitor` | `owned` | Hard isolation wall preventing competitor data from entering owned totals, rollups, or return rates |
+| **Ownership** | `dataset_type` | `owned`, `competitor` | `owned` | Hard isolation wall preventing competitor data from entering owned totals and rollups |
 | **Offering** | `offering_type` | `physical_product`, `service`, `mixed`, `general_brand` | `general_brand` | Separates physical merchandise feedback from service/logistics/support and general brand commentary |
-| **Record Kind** | `record_type` | `feedback`, `return` | `feedback` | Distinguishes standard customer feedback from verified physical product return reasons |
+| **Record Kind** | `record_type` | `feedback` | `feedback` | Standard customer feedback classification |
 | **Rival Brand** | `competitor_name` | Nullable `TEXT` | `NULL` | Identifies rival brand (e.g., `RivalWear`, `AudioMax`) when `dataset_type = 'competitor'` |
 
 ---
 
 ## 3. Database Schema & Relationships
 
-Defined idempotently across [`001_modules_13_14_schema.sql`](../backend/migrations/001_modules_13_14_schema.sql), [`002_module_13_5_catalog_qa.sql`](../backend/migrations/002_module_13_5_catalog_qa.sql), and [`003_module_13_5_intelligent_resolution.sql`](../backend/migrations/003_module_13_5_intelligent_resolution.sql). All tenant tables are scoped by `(workspace_id, project_id)` with zero RBAC role gates.
+Defined idempotently across [`001_modules_13_14_schema.sql`](../backend/migrations/001_modules_13_14_schema.sql), [`002_module_13_5_catalog_qa.sql`](../backend/migrations/002_module_13_5_catalog_qa.sql), [`003_module_13_5_intelligent_resolution.sql`](../backend/migrations/003_module_13_5_intelligent_resolution.sql), and [`004_drop_returns_qa.sql`](../backend/migrations/004_drop_returns_qa.sql). All tenant tables are scoped by `(workspace_id, project_id)` with zero RBAC role gates.
 
 ```mermaid
 erDiagram
@@ -87,11 +87,7 @@ erDiagram
     product_catalog_skus ||--o{ feedback_product_links : "referenced by"
     feedback_items ||--o{ aspect_labels : "has clauses"
     product_catalog_skus ||--o{ aspect_labels : "attributed to (sku_id)"
-    product_catalog_skus ||--o{ product_order_cohorts : "eligible denominator"
-    product_catalog_skus ||--o{ product_returns : "returned SKU"
-    product_order_cohorts ||--o{ product_returns : "cohort window"
-    feedback_items ||--o{ product_returns : "analyzed return reason"
-    product_catalog_skus ||--o{ qa_tasks : "QA follow-up"
+    feedback_sources ||--o{ competitor_datasets : "isolated competitor import"
 ```
 
 ### Core Table Contracts
@@ -111,20 +107,16 @@ erDiagram
 4. **`aspect_labels` (Clause-Level Product Attribution)**
    - Extended with nullable `sku_id` (FK → `product_catalog_skus` ON DELETE SET NULL) and `product_ref` (`TEXT`, e.g., `"SKU-NP-JKT01"`).
    - Enables multi-product reviews to bind each clause's polarity exclusively to the product discussed in that clause.
-5. **`product_order_cohorts`**
-   - Columns: `id`, `workspace_id`, `project_id`, `sku_id` (FK → `product_catalog_skus` ON DELETE CASCADE), `cohort_start` (`DATE`), `cohort_end` (`DATE`), `channel` (default `'all'`), `eligible_orders` (`INT CHECK (eligible_orders >= 0)`).
-   - **Unique Constraint:** `(workspace_id, project_id, sku_id, cohort_start, cohort_end, channel)` for idempotent upsert.
-6. **`product_returns`**
-   - Columns: `id`, `workspace_id`, `project_id`, `catalog_sku_id`, `sku`, `order_id`, `variant`, `size`, `defect_code`, `defect_source` (`explicit` | `inferred_nlp`), `returned_at`, `cohort_id` (FK → `product_order_cohorts`), `eligible_cohort_id` (legacy compatibility), `feedback_id` (FK → `feedback_items`), `comment_redacted`, `dataset_type` (`CHECK (dataset_type = 'owned')`).
-   - **Idempotent Deduplication Index:** `product_returns_order_sku_uidx` on `(workspace_id, project_id, order_id, catalog_sku_id) WHERE order_id IS NOT NULL AND catalog_sku_id IS NOT NULL`.
-7. **`qa_tasks`**
-   - Columns: `id`, `workspace_id`, `project_id`, `catalog_sku_id`, `sku`, `defect_code`, `title`, `description`, `severity` (`low` | `medium` | `high` | `critical`), `status` (`open` | `in_progress` | `resolved`), `return_rate_pct`, `evidence_feedback_ids`, `linked_feedback_ids` (`JSONB`), `linked_return_ids` (`JSONB`), `evidence_quotes` (`JSONB`), `created_at`, `updated_at`, `resolved_at`.
+5. **`competitor_datasets`**
+   - Isolated competitor import metadata. Competitor reviews live on `feedback_items` with `dataset_type = 'competitor'` and never enter owned analytics.
+
+Returns & QA tables (`product_returns`, `qa_tasks`, `product_order_cohorts`, `eligible_order_cohorts`) were dropped by `004_drop_returns_qa.sql`. Competitor isolation tables were not altered.
 
 ---
 
 ## 4. The 4-Stage Intelligent Product & Offering Resolution Pipeline
 
-Implemented cleanly in [`backend/app/features/catalog/resolver.py`](../backend/app/features/catalog/resolver.py).
+Implemented cleanly in [`backend/app/features/catalog/resolver.py`](../backend/app/features/catalog/resolver.py). Catalog helpers live in [`backend/app/features/catalog/service.py`](../backend/app/features/catalog/service.py).
 
 ### Stage 1 — Explicit Field Parsing (`confidence = 1.0`)
 - Accepts **single** (`product_sku` / `sku` / `product_id`) AND **multi-SKU** inputs (`product_skus` / `skus` as a JSON array `["SKU-VS-HDP01", "SKU-VS-SPK02"]` or comma/semicolon-separated string `"SKU-VS-HDP01, SKU-VS-SPK02"`) across Direct Text, CSV, and JSON ingestion.
@@ -144,7 +136,7 @@ Implemented cleanly in [`backend/app/features/catalog/resolver.py`](../backend/a
   - `inferred_defect_code`: standardized physical defect code
   - Per-aspect `product_ref`: which product/SKU each aspect clause refers to
 - `merge_llm_mentioned_products()` reconciles any newly surfaced product against `product_catalog_skus` (linking known SKUs or recording unmapped mentions).
-- **Local Deterministic Defect Inference (`infer_defect_code`):** Runs on return reasons and defect text when `defect_code` is omitted (`broken zipper` → `broken_zipper`, `runs small`/`too tight` → `runs_small`, `stitching`/`seam` → `stitching_defect`, `arrived damaged`/`crushed box` → `damaged_in_transit`, `battery died`/`won't turn on` → `defective_hardware`, etc.), tagging `product_returns.defect_source = 'inferred_nlp'`.
+- **Local Deterministic Defect Inference (`infer_defect_code`):** Runs on feedback text when `defect_code` is omitted (`broken zipper` → `broken_zipper`, `runs small`/`too tight` → `runs_small`, `stitching`/`seam` → `stitching_defect`, `arrived damaged`/`crushed box` → `damaged_in_transit`, `battery died`/`won't turn on` → `defective_hardware`, etc.).
 
 ### Clause-Level Aspect-to-SKU Binding (`bind_aspects_to_skus`)
 For each aspect label on a feedback item:
@@ -170,35 +162,20 @@ For each aspect label on a feedback item:
 
 ---
 
-## 5. Deterministic Return Rates, Cohort Windows & Idempotent Deduplication
+## 5. Hard Competitor Isolation & Aligned Benchmarking
 
-Implemented in [`backend/app/features/returns/service.py`](../backend/app/features/returns/service.py).
-
-- **Formula (100% SQL/Python Deterministic, Never LLM-Computed):**
-  $$\text{return\_rate\_pct} = \text{round}\!\left(100.0 \times \frac{\text{distinct\_returned\_orders}}{\text{eligible\_orders}},\; 2\right)$$
-- **Zero / Missing Denominator Rule:** If no order cohort exists for a SKU/window OR `eligible_orders == 0`, the API returns:
-  - `return_rate: null`, `return_rate_pct: null`
-  - `return_rate_status: "Unavailable"`
-  - `return_rate_note: "Unavailable — add order cohort"`
-  - **Never `0%` or `0.0`** (avoiding misleading false zero-defect rates).
-- **Idempotent Return Re-Import:** Uploading or posting returns with `(order_id, sku)` matches `product_returns_order_sku_uidx` and updates the existing row in place (`updated` counter incremented, `0` duplicates created).
-- **Return Reason Pipeline:** Every non-empty `return_reason_text` / `comment` creates a `feedback_items` row with `record_type = 'return'`, `dataset_type = 'owned'` and runs through **13.4 PII Redaction → 13.2 `langdetect` Translation → 14 Hybrid Sentiment/ABSA**.
-- **Rollup Dimensions:** `GET /v1/feedback/returns/summary` returns overall rate plus deterministic breakdowns `by_sku`, `by_brand`, `by_category`, and `by_variant_defect` (`sku`, `variant`, `size`, `defect_code`, `return_count`, `inferred_count`).
-- **One-Click QA Follow-Up Tasks:** `POST /v1/feedback/qa-tasks` automatically captures the SKU's current verified `return_rate_pct`, attaches matching `linked_return_ids`, `linked_feedback_ids`, and redacted `evidence_quotes`, supports `severity` (`low` | `medium` | `high` | `critical`), and tracks status lifecycle `open` → `in_progress` → `resolved` (stamping `resolved_at` automatically upon resolution).
-
----
-
-## 6. Hard Competitor Isolation & Aligned Benchmarking
+Implemented in [`backend/app/features/competitors/service.py`](../backend/app/features/competitors/service.py).
 
 - **Write Isolation:** Competitor imports (`POST /v1/feedback/competitors/import` or `POST /v1/feedback/imports` with `dataset_type="competitor"`) stamp `dataset_type = 'competitor'` and `competitor_name` on every item and source. Raw files archive locally in `backend/storage/uploads/`.
-- **Query Isolation Wall:** Every owned analytics query (`GET /v1/catalog/rollup`, `GET /v1/feedback/returns/summary`, `GET /v1/sentiment/themes`, `GET /v1/sentiment/observations`) filters strictly on `WHERE dataset_type = 'owned'`. Competitor reviews **never** leak into owned counts, SKU rollups, or return rates.
-- **Aligned Comparison (`GET /v1/returns/competitors/compare`):**
+- **Query Isolation Wall:** Every owned analytics query (`GET /v1/catalog/rollup`, `GET /v1/sentiment/themes`, `GET /v1/sentiment/observations`) filters strictly on `WHERE dataset_type = 'owned'`. Competitor reviews **never** leak into owned counts or SKU rollups.
+- **Aligned Comparison (`GET /v1/feedback/competitors/compare`):**
   - Filters BOTH datasets identically by `category_id` / `category_name`, `channel`, `start_date` / `end_date` (plus optional `competitor_name` for the rival side).
-  - Always returns explicit separate denominators (`n_owned` and `n_competitor`), `small_sample_notes` when `n < 10`, per-rival breakdown (`competitors_by_name`), and `competitor.competitor_return_rate: null` with note `"Private competitor return/sales rates are not measured. Separate denominator n_competitor applies."`.
+  - Always returns explicit separate denominators (`n_owned` and `n_competitor`), `small_sample_notes` when `n < 10`, and per-rival breakdown (`competitors_by_name`).
+  - Competitor reviews stay on a separate comparison path from customer records.
 
 ---
 
-## 7. API Contract Reference & Sample Payloads
+## 6. API Contract Reference & Sample Payloads
 
 All endpoints require `Authorization: Bearer <token>` (zero RBAC — every authenticated user has full access).
 
@@ -208,12 +185,8 @@ All endpoints require `Authorization: Bearer <token>` (zero RBAC — every authe
 | `GET` / `POST` / `PATCH` / `DELETE` | `/v1/catalog/skus` | Manage multi-brand SKUs, `company_name`/`brand`, and search `aliases` |
 | `POST` | `/v1/catalog/links/{link_id}/map` | One-click map an unmapped `raw_product_mention` to an existing or new SKU (optionally saving alias) |
 | `GET` | `/v1/catalog/rollup` | Offering Type → Category → Brand → SKU → Linked Feedbacks rollup + `unmapped_mentions` |
-| `GET` / `POST` | `/v1/feedback/returns/cohorts` | List or idempotently upsert eligible order cohorts (JSON, CSV, or JSON file) |
-| `POST` | `/v1/feedback/returns/import` | Single or bulk owned returns import with `(order_id, sku)` idempotency & NLP defect inference |
-| `GET` | `/v1/feedback/returns/summary` | Deterministic return rates overall, `by_sku`, `by_brand`, `by_category`, `by_variant_defect` |
-| `GET` / `POST` / `PATCH` | `/v1/feedback/qa-tasks` | Traceable QA follow-up tasks with severity, verified rate, linked evidence, and `resolved_at` |
 | `POST` | `/v1/feedback/competitors/import` | Import isolated competitor reviews tagged with `competitor_name` |
-| `GET` | `/v1/returns/competitors/compare` | Aligned Owned vs. Competitor sentiment & theme benchmark with separate denominators |
+| `GET` | `/v1/feedback/competitors/compare` | Aligned Owned vs. Competitor sentiment & theme benchmark with separate denominators |
 
 ### Sample 1 — Random Multi-Product Mixed Review (Zero Explicit SKU Provided)
 
@@ -272,75 +245,30 @@ All endpoints require `Authorization: Bearer <token>` (zero RBAC — every authe
 }
 ```
 
-### Sample 3 — Order Cohort Upsert & Deterministic Return Rate
+### Sample 3 — Aligned Competitor Benchmark
 
-**Request:** `POST /v1/feedback/returns/cohorts`
-```json
-{
-  "sku": "SKU-NP-JKT01",
-  "cohort_start": "2026-01-01",
-  "cohort_end": "2026-12-31",
-  "channel": "all",
-  "eligible_orders": 400
-}
-```
-
-**Response (`GET /v1/feedback/returns/summary?sku=SKU-NP-JKT01` after 40 returns):**
-```json
-{
-  "sku": "SKU-NP-JKT01",
-  "returned_orders": 40,
-  "eligible_orders": 400,
-  "n": 400,
-  "return_rate": 10.0,
-  "return_rate_pct": 10.0,
-  "return_rate_status": "ok",
-  "formula": "100.0 * distinct_returned_orders / eligible_orders"
-}
-```
-
-### Sample 4 — Opening a QA Task
-
-**Request:** `POST /v1/feedback/qa-tasks`
-```json
-{
-  "sku": "SKU-NP-JKT01",
-  "defect_code": "broken_zipper",
-  "severity": "high",
-  "title": "Audit Aero Jacket zipper supplier batch",
-  "description": "10.0% return rate driven by broken_zipper on Size L"
-}
-```
-
-### Sample 5 — Aligned Competitor Benchmark
-
-**Request:** `GET /v1/returns/competitors/compare?competitor_name=RivalWear&category_name=Outerwear%20%26%20Jackets`
+**Request:** `GET /v1/feedback/competitors/compare?competitor_name=RivalWear&category_name=Outerwear%20%26%20Jackets`
 ```json
 {
   "n_owned": 2,
   "n_competitor": 2,
   "owned": {
     "feedback_count": 2,
-    "return_rate": 10.0,
-    "return_rate_status": "ok",
     "sentiment_split": { "positive": 0, "negative": 1, "neutral": 0, "mixed": 1 }
   },
   "competitor": {
     "feedback_count": 2,
-    "return_rate": null,
-    "competitor_return_rate": null,
-    "return_rate_status": "Unavailable",
-    "note": "Private competitor return/sales rates are not measured. Separate denominator n_competitor applies."
+    "note": "Competitor reviews are kept separate from customer records."
   },
   "competitors_by_name": [
-    { "competitor_name": "RivalWear", "n_competitor": 2, "competitor_return_rate": null }
+    { "competitor_name": "RivalWear", "n_competitor": 2 }
   ]
 }
 ```
 
 ---
 
-## 8. Worked Multi-Brand Test Scenarios & Verification Checklist
+## 7. Worked Multi-Brand Test Scenarios & Verification Checklist
 
 Covered automatically in [`backend/tests/test_module_13_5_intelligent.py`](../backend/tests/test_module_13_5_intelligent.py):
 
@@ -352,5 +280,4 @@ Covered automatically in [`backend/tests/test_module_13_5_intelligent.py`](../ba
 | **C — Explicit Multi-SKU CSV/JSON + Text** | `VoltSound Tech` (`SKU-VS-HDP01`, `SKU-VS-SPK02`) | Multi-SKU CSV & JSON files saved locally in `backend/storage/uploads/`; grouped strictly under `Electronics & Audio → VoltSound Tech` separate from `NorthPeak Apparel` |
 | **D — Unmapped Mention → One-Click Map** | *"The Solar Backpack strap tore immediately."* → `SKU-NP-BPK03` (`Accessories`) | Captured as `raw_product_mention = "Solar Backpack"` (`sku_id = None`), mapped via `POST /v1/catalog/links/{id}/map`, alias persisted, appears in `Accessories` rollup |
 | **E — General Brand** | *"I really love shopping with NorthPeak overall!"* | `offering_type = "general_brand"`, `0` SKU links |
-| **F — Cohorts, Idempotent Returns, NLP Defects & QA** | `SKU-NP-JKT01` (40 / 400 = `10.0%`), `SKU-VS-HDP01` (5 / no cohort = `null`/`Unavailable`) | Exact `10.0%` rate; re-importing same 40-row return CSV creates `0` duplicates (`updated = 40`); omitted defect inferred via NLP (`defect_source = "inferred_nlp"`); QA task attaches rate + redacted quotes and transitions `open` → `in_progress` → `resolved` (`resolved_at` set) |
-| **G — Isolated Competitor Brands** | `RivalWear` (`Outerwear & Jackets`), `AudioMax` (`Electronics & Audio`) | `0` leakage into owned feedback counts, owned catalog rollups, or owned return rates; aligned compare returns exact `n_owned` vs `n_competitor` and `competitor_return_rate = null` |
+| **G — Isolated Competitor Brands** | `RivalWear` (`Outerwear & Jackets`), `AudioMax` (`Electronics & Audio`) | `0` leakage into owned feedback counts or owned catalog rollups; aligned compare returns exact `n_owned` vs `n_competitor` |

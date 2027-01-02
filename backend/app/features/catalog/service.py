@@ -1,4 +1,4 @@
-"""Module 13.5 Multi-Brand Product Categories, SKU Catalog, Aliases, Unmapped Links & Rollups."""
+"""Product categories, SKU catalog, aliases, unmapped links, and catalog rollups."""
 
 from __future__ import annotations
 
@@ -10,13 +10,10 @@ from sqlalchemy.orm import Session
 
 from app.models import (
     AspectLabel,
-    EligibleOrderCohort,
     FeedbackItem,
     FeedbackProductLink,
     ProductCatalogSku,
     ProductCategory,
-    ProductOrderCohort,
-    ProductReturn,
 )
 
 # Seeded default categories across BOTH physical products and services
@@ -508,10 +505,10 @@ def product_category_rollup(
     dataset_type: str = "owned",
     brand: str | None = None,
 ) -> dict:
-    """Group strictly owned (default) feedback & returns by Offering Type -> Category -> Brand -> SKU -> Feedbacks.
+    """Group feedback by Offering Type -> Category -> Brand -> SKU -> Feedbacks.
 
     Uses `feedback_product_links` (M:N) and `aspect_labels.sku_id` so multi-product reviews
-    never pollute one product's sentiment with another product's clause!
+    never pollute one product's sentiment with another product's clause.
     """
     ensure_default_categories(db, workspace_id, project_id)
     cats = {
@@ -574,54 +571,7 @@ def product_category_rollup(
             )
         )
 
-    returns = list(
-        db.scalars(
-            select(ProductReturn).where(
-                ProductReturn.workspace_id == workspace_id,
-                ProductReturn.project_id == project_id,
-                ProductReturn.dataset_type == "owned",
-            )
-        )
-    ) if dataset_type == "owned" else []
-
-    # Merge both product_order_cohorts (new) and eligible_order_cohorts (legacy) denominators cleanly
-    new_cohorts = list(
-        db.scalars(
-            select(ProductOrderCohort).where(
-                ProductOrderCohort.workspace_id == workspace_id,
-                ProductOrderCohort.project_id == project_id,
-            )
-        )
-    )
-    legacy_cohorts = list(
-        db.scalars(
-            select(EligibleOrderCohort).where(
-                EligibleOrderCohort.workspace_id == workspace_id,
-                EligibleOrderCohort.project_id == project_id,
-            )
-        )
-    )
-
-    returns_by_sku: dict[str, list[ProductReturn]] = {}
-    for r in returns:
-        if r.sku:
-            returns_by_sku.setdefault(r.sku.upper(), []).append(r)
-
-    eligible_by_sku: dict[str, int] = {}
-    has_cohort_sku: set[str] = set()
-    for ch in new_cohorts:
-        info = by_id.get(ch.sku_id)
-        if info:
-            code = info["product_sku"].upper()
-            has_cohort_sku.add(code)
-            eligible_by_sku[code] = eligible_by_sku.get(code, 0) + int(ch.eligible_orders)
-    for ch in legacy_cohorts:
-        if ch.sku and ch.eligible_orders is not None:
-            code = ch.sku.upper()
-            has_cohort_sku.add(code)
-            eligible_by_sku[code] = eligible_by_sku.get(code, 0) + int(ch.eligible_orders)
-
-    # Offering-type counts across owned dataset
+    # Offering-type counts across the selected dataset
     offering_counts = {"physical_product": 0, "service": 0, "mixed": 0, "general_brand": 0}
     for it in items:
         ot = it.offering_type or "general_brand"
@@ -692,7 +642,7 @@ def product_category_rollup(
             "defect_codes": list(s.defect_codes or []),
         }
 
-    for code in set(feedbacks_by_sku.keys()) | set(returns_by_sku.keys()):
+    for code in set(feedbacks_by_sku.keys()):
         if code not in sku_entries:
             info = by_code.get(code)
             s_brand = (info["brand"] if info else None) or "Unassigned Brand"
@@ -727,9 +677,6 @@ def product_category_rollup(
             "sentiment_split": {"positive": 0, "negative": 0, "neutral": 0, "mixed": 0},
             "top_aspects": {},
             "defect_tags": {},
-            "returned_orders": 0,
-            "eligible_orders": 0,
-            "_has_cohort": False,
             "skus": [],
             "_brands": {},
         }
@@ -745,10 +692,8 @@ def product_category_rollup(
                 seen_fb.add(it.id)
                 sku_items_dedup.append((it, sid or sku_uuid, msrc))
 
-        sku_returns = returns_by_sku.get(code, [])
         split = {"positive": 0, "negative": 0, "neutral": 0, "mixed": 0}
         aspect_counts: dict[str, int] = {}
-        defect_counts: dict[str, int] = {}
         fb_summaries: list[dict] = []
 
         for it, sid, msrc in sku_items_dedup:
@@ -776,15 +721,6 @@ def product_category_rollup(
                 }
             )
 
-        for r in sku_returns:
-            if r.defect_code:
-                defect_counts[r.defect_code] = defect_counts.get(r.defect_code, 0) + 1
-
-        ret_orders = len({r.order_id or str(r.id) for r in sku_returns})
-        elig = eligible_by_sku.get(code, 0)
-        has_ch = code in has_cohort_sku and elig > 0
-        ret_rate = round(100.0 * ret_orders / elig, 2) if has_ch else None
-
         sku_payload = {
             **meta,
             "feedback_count": len(sku_items_dedup),
@@ -793,15 +729,7 @@ def product_category_rollup(
                 {"theme_id": k, "count": v}
                 for k, v in sorted(aspect_counts.items(), key=lambda x: x[1], reverse=True)[:5]
             ],
-            "defect_tags": [
-                {"defect_code": k, "count": v}
-                for k, v in sorted(defect_counts.items(), key=lambda x: x[1], reverse=True)
-            ],
-            "returned_orders": ret_orders,
-            "eligible_orders": elig if code in has_cohort_sku else None,
-            "return_rate": ret_rate,
-            "return_rate_pct": ret_rate,
-            "return_rate_status": "ok" if ret_rate is not None else "Unavailable",
+            "defect_tags": [],
             "feedbacks": fb_summaries,
         }
 
@@ -818,9 +746,6 @@ def product_category_rollup(
                 "sentiment_split": {"positive": 0, "negative": 0, "neutral": 0, "mixed": 0},
                 "top_aspects": {},
                 "defect_tags": {},
-                "returned_orders": 0,
-                "eligible_orders": 0,
-                "_has_cohort": False,
                 "skus": [],
                 "_brands": {},
             }
@@ -833,12 +758,6 @@ def product_category_rollup(
             bucket["sentiment_split"][k] += v
         for k, v in aspect_counts.items():
             bucket["top_aspects"][k] = bucket["top_aspects"].get(k, 0) + v
-        for k, v in defect_counts.items():
-            bucket["defect_tags"][k] = bucket["defect_tags"].get(k, 0) + v
-        bucket["returned_orders"] += ret_orders
-        if code in has_cohort_sku:
-            bucket["_has_cohort"] = True
-            bucket["eligible_orders"] += elig
 
         b_name = meta["brand"] or "Unassigned Brand"
         brand_bucket = bucket["_brands"].setdefault(
@@ -859,16 +778,9 @@ def product_category_rollup(
 
     categories_out = []
     for bucket in categories_map.values():
-        has_ch = bucket.pop("_has_cohort")
         fb_ids = bucket.pop("_fb_ids")
         brands_map = bucket.pop("_brands")
         bucket["feedback_count"] = len(fb_ids)
-        elig = bucket["eligible_orders"]
-        ret_rate = round(100.0 * bucket["returned_orders"] / elig, 2) if (has_ch and elig > 0) else None
-        bucket["eligible_orders"] = elig if has_ch else None
-        bucket["return_rate"] = ret_rate
-        bucket["return_rate_pct"] = ret_rate
-        bucket["return_rate_status"] = "ok" if ret_rate is not None else "Unavailable"
         bucket["top_aspects"] = [
             {"theme_id": k, "count": v}
             for k, v in sorted(bucket["top_aspects"].items(), key=lambda x: x[1], reverse=True)[:5]

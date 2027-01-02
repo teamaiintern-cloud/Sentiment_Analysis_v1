@@ -314,9 +314,9 @@ export function ImportPage() {
         <form className="card" onSubmit={submitFile}>
           <h2>Upload CSV File</h2>
           <p className="small muted">
-            Columns: <code>text</code> (or <code>comment</code>/<code>review</code>), optional <code>external_id</code>,{" "}
-            <code>product_sku</code> / <code>product_skus</code>, <code>brand</code>, <code>product_name</code>,{" "}
-            <code>category</code>, <code>dataset_type</code>, <code>competitor_name</code>, <code>channel</code>.
+            Review text is detected from columns such as <code>text</code>, <code>review</code>, <code>ReviewText</code>,{" "}
+            <code>comment</code>, or <code>feedback</code>. Product/category columns such as <code>Category</code>,{" "}
+            <code>product_name</code>, <code>product_sku</code>, <code>brand</code>, and <code>channel</code> are mapped automatically.
           </p>
           <div className="grid cols-2">
             <div className="field">

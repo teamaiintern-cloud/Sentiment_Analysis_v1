@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+import csv
 import io
 import json
 import logging
+import re
 from datetime import datetime, timezone
 from typing import Any
 from uuid import UUID, uuid4
@@ -30,7 +32,7 @@ from app.features.pii_redaction.engine import (
 )
 from app.features.catalog.resolver import parse_explicit_skus, resolve_products_on_ingest
 from app.features.pii_redaction.vault import store_token, vault_enabled
-from app.features.returns.catalog import build_sku_lookup, normalize_sku
+from app.features.catalog.service import build_sku_lookup, normalize_sku
 from app.features.translation.service import translate_redacted_text
 from app.models import (
     FeedbackFtsDocument,
@@ -48,15 +50,34 @@ from app.models.schemas import CanonicalFeedbackRow
 logger = logging.getLogger(__name__)
 
 FIELD_ALIASES = {
-    "text": ["text", "comment", "review", "body", "message", "feedback", "content"],
-    "external_id": ["external_id", "id", "ticket_id", "review_id", "record_id"],
-    "timestamp": ["timestamp", "observed_at", "created_at", "date", "time"],
+    "text": [
+        "review_text",
+        "reviewtext",
+        "review_body",
+        "review_content",
+        "customer_review",
+        "feedback_text",
+        "comment_text",
+        "text",
+        "comment",
+        "comments",
+        "review",
+        "body",
+        "message",
+        "feedback",
+        "content",
+        "description",
+        "opinion",
+        "remarks",
+    ],
+    "external_id": ["external_id", "id", "ticket_id", "review_id", "record_id", "source_review_id"],
+    "timestamp": ["timestamp", "observed_at", "created_at", "date", "time", "review_date"],
     "channel": ["channel", "source_channel", "medium"],
-    "product_sku": ["product_sku", "sku", "product", "product_id"],
+    "product_sku": ["product_sku", "sku", "product_id", "item_sku"],
     "product_skus": ["product_skus", "skus", "sku_list"],
-    "product_name": ["product_name", "item_name", "product_title"],
+    "product_name": ["product_name", "item_name", "product_title", "product", "item", "title", "competitor_product_name"],
     "brand": ["brand", "company_name", "company"],
-    "category_name": ["category", "category_name", "product_category"],
+    "category_name": ["category", "category_name", "product_category", "department", "dept"],
     "competitor_name": ["competitor_name", "competitor", "rival_brand"],
     "dataset_type": ["dataset_type"],
     "record_type": ["record_type"],
@@ -66,6 +87,30 @@ FIELD_ALIASES = {
     "customer_tier": ["customer_tier", "tier", "customer_level"],
     "lang": ["lang", "language", "language_code"],
 }
+
+SKU_LIKE_RE = re.compile(r"^[A-Z0-9]+(?:[-_][A-Z0-9]+)+$", re.IGNORECASE)
+
+
+def normalize_field_key(name: Any) -> str:
+    raw = str(name or "").strip().lstrip("\ufeff")
+    camel = re.sub(r"([a-z0-9])([A-Z])", r"\1_\2", raw)
+    return re.sub(r"[^a-z0-9]+", "", camel.lower())
+
+
+def _looks_like_sku(value: Any) -> bool:
+    text = str(value or "").strip()
+    if not text or " " in text:
+        return False
+    return bool(SKU_LIKE_RE.match(text))
+
+
+def _normalized_row(row: dict[str, Any]) -> dict[str, Any]:
+    lookup: dict[str, Any] = {}
+    for key, value in row.items():
+        normalized = normalize_field_key(key)
+        if normalized and normalized not in lookup:
+            lookup[normalized] = value
+    return lookup
 
 
 def parse_csv_bytes(payload: bytes) -> list[Any]:
@@ -80,12 +125,20 @@ def parse_csv_bytes(payload: bytes) -> list[Any]:
             continue
     if decoded_text is None:
         raise ValueError("Malformed CSV file: unable to decode text encoding")
+    sep = ","
+    try:
+        dialect = csv.Sniffer().sniff(decoded_text[:4096], delimiters=",;\t|")
+        if dialect.delimiter:
+            sep = dialect.delimiter
+    except csv.Error:
+        sep = ","
     try:
         frame = pd.read_csv(
             io.StringIO(decoded_text),
             dtype=str,
             keep_default_na=True,
             skip_blank_lines=True,
+            sep=sep,
         )
     except Exception as exc:
         raise ValueError(f"Malformed CSV file: {exc}") from exc
@@ -129,20 +182,25 @@ def parse_json_payload(payload: Any) -> list[Any]:
         for key in ("items", "records", "data", "feedback", "reviews", "rows"):
             if isinstance(payload.get(key), list):
                 return payload[key]
-        if any(k in payload for k in FIELD_ALIASES["text"]):
+        payload_keys = {normalize_field_key(key) for key in payload}
+        text_keys = {normalize_field_key(alias) for alias in FIELD_ALIASES["text"]}
+        if payload_keys & text_keys:
             return [payload]
     raise ValueError('JSON must be an array of objects, NDJSON lines, or {"items": [...]}')
 
 
 def _pick(row: dict[str, Any], canonical: str, column_map: dict[str, str] | None) -> Any:
+    lookup = _normalized_row(row)
     if column_map and canonical in column_map:
-        return row.get(column_map[canonical])
+        wanted = column_map[canonical]
+        if wanted in row and row[wanted] not in (None, ""):
+            return row[wanted]
+        value = lookup.get(normalize_field_key(wanted))
+        return None if value in (None, "") else value
     for alias in FIELD_ALIASES[canonical]:
-        if alias in row and row[alias] not in (None, ""):
-            return row[alias]
-        for key, value in row.items():
-            if str(key).strip().lower() == alias and value not in (None, ""):
-                return value
+        value = lookup.get(normalize_field_key(alias))
+        if value not in (None, ""):
+            return value
     return None
 
 
@@ -165,15 +223,20 @@ def map_row(row: dict[str, Any], column_map: dict[str, str] | None) -> dict[str,
         "lang",
     ):
         if mapped.get(field) is not None:
-            mapped[field] = str(mapped[field])
+            mapped[field] = str(mapped[field]).strip()
+    if not mapped.get("product_sku") and _looks_like_sku(mapped.get("product_name")):
+        mapped["product_sku"] = mapped["product_name"]
+    # Files that only provide a category still need a product label for review analysis.
+    if not mapped.get("product_name") and mapped.get("category_name"):
+        mapped["product_name"] = mapped["category_name"]
     raw_skus = mapped.get("product_skus")
     mapped["product_skus"] = parse_explicit_skus(None, raw_skus)
     extras = {}
-    known = {alias for aliases in FIELD_ALIASES.values() for alias in aliases}
+    known = {normalize_field_key(alias) for aliases in FIELD_ALIASES.values() for alias in aliases}
     if column_map:
-        known.update(str(v).strip().lower() for v in (column_map or {}).values())
+        known.update(normalize_field_key(v) for v in (column_map or {}).values())
     for key, value in row.items():
-        if str(key).strip().lower() not in known:
+        if normalize_field_key(key) not in known:
             extras[str(key)] = None if value is None else (value if isinstance(value, (str, int, float, bool)) else str(value))
     mapped["extra"] = extras
     return mapped
@@ -490,6 +553,24 @@ def ingest_canonical_records(
             if row_dataset_type == "competitor"
             else None
         )
+        if row_dataset_type == "competitor" and not row_competitor_name:
+            errors.append(
+                write_import_error(
+                    db,
+                    workspace_id=workspace_id,
+                    project_id=project_id,
+                    source_id=source.id,
+                    batch_id=batch_id,
+                    row_number=index,
+                    external_id=safe_external_id,
+                    error_code="missing_competitor_name",
+                    error_reason=f"Row {index}: competitor reviews require a competitor_name",
+                    tenant_rules=rules,
+                )
+            )
+            continue
+        if row_dataset_type == "owned":
+            row_competitor_name = None
 
         metadata = {
             "timestamp": canonical.timestamp.isoformat() if canonical.timestamp else None,
@@ -556,15 +637,27 @@ def ingest_canonical_records(
         )
         # Stages 1 & 2: Resolve explicit multi-SKU(s) + local catalog PhraseMatcher + unmapped mentions
         match_src = "csv_column" if ingest_mode != "text" else "explicit_input"
-        product_links = resolve_products_on_ingest(
-            db,
-            item=item,
-            explicit_skus=explicit_skus,
-            product_name=canonical.product_name,
-            brand=canonical.brand,
-            category_name=canonical.category_name,
-            match_source=match_src,
-        )
+        if row_dataset_type == "competitor":
+            from app.features.competitors.service import associate_competitor_product
+
+            product_links = associate_competitor_product(
+                db,
+                item=item,
+                competitor_name=row_competitor_name or "",
+                product_name=canonical.product_name,
+                category_name=canonical.category_name,
+                source_product_id=canonical.product_sku,
+            )
+        else:
+            product_links = resolve_products_on_ingest(
+                db,
+                item=item,
+                explicit_skus=explicit_skus,
+                product_name=canonical.product_name,
+                brand=canonical.brand,
+                category_name=canonical.category_name,
+                match_source=match_src,
+            )
         sku_by_id, _ = build_sku_lookup(db, workspace_id, project_id)
         primary_cat_info = sku_by_id.get(item.catalog_sku_id) if item.catalog_sku_id else None
         _sync_translation_row(db, item, translation)
@@ -638,10 +731,10 @@ def ingest_canonical_records(
                 "record_type": item.record_type,
                 "competitor_name": item.competitor_name,
                 "product_sku": item.product_sku,
-                "product_name": primary_cat_info["product_name"] if primary_cat_info else None,
-                "brand": primary_cat_info["brand"] if primary_cat_info else None,
+                "product_name": (primary_cat_info["product_name"] if primary_cat_info else None) or canonical.product_name,
+                "brand": (primary_cat_info["brand"] if primary_cat_info else None) or canonical.brand,
                 "category_id": primary_cat_info["category_id"] if primary_cat_info else None,
-                "category_name": primary_cat_info["category_name"] if primary_cat_info else None,
+                "category_name": (primary_cat_info["category_name"] if primary_cat_info else None) or canonical.category_name,
                 "product_links": [
                     {
                         "id": str(lnk.id),

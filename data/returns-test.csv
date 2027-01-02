@@ -1,0 +1,4 @@
+external_return_id,sku,quantity,customer_reason,return_date,order_id
+R-TEST-1,JACKET-1,1,The zipper is broken,2026-12-02,O-100
+R-TEST-1,PHONE-1,1,runs small,2026-12-02,O-100
+R-TEST-2,UNKNOWN-SKU,1,arrived damaged,2026-12-03,O-101

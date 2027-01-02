@@ -23,11 +23,6 @@ export function formatCount(value?: number | null, unavailable = "Unavailable") 
   return value.toLocaleString();
 }
 
-export function formatRate(value?: number | null, status?: string | null) {
-  if (status === "Unavailable" || value == null) return "Unavailable";
-  return `${value}%`;
-}
-
 export function inDateRange(value: string | null | undefined, from: string, to: string) {
   if (!from && !to) return true;
   if (!value) return false;

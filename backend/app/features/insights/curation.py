@@ -5,7 +5,8 @@ from __future__ import annotations
 from uuid import UUID
 
 from fastapi import HTTPException
-from sqlalchemy import select
+from sqlalchemy import select, text
+from sqlalchemy.exc import DBAPIError
 from sqlalchemy.orm import Session
 
 from app.features.insights.clustering import centroid_similarity, recompute_centroid, unique_member_count
@@ -19,6 +20,27 @@ from app.models import (
     ObservationMember,
     ObservationRevision,
 )
+
+
+def _rpc_error(exc: DBAPIError) -> HTTPException:
+    message = str(getattr(exc, "orig", exc) or exc)
+    lowered = message.lower()
+    if "not found" in lowered:
+        return HTTPException(status_code=404, detail=message.split("\n")[0])
+    return HTTPException(status_code=400, detail=message.split("\n")[0])
+
+
+def _call_rpc(db: Session, sql: str, params: dict) -> dict:
+    try:
+        payload = db.execute(text(sql), params).scalar()
+    except DBAPIError as exc:
+        db.rollback()
+        raise _rpc_error(exc) from exc
+    db.flush()
+    db.expire_all()
+    if isinstance(payload, dict):
+        return payload
+    return {}
 
 
 def resolve_observation(db: Session, workspace_id: UUID, project_id: UUID, obs_id: UUID) -> Observation:
@@ -214,6 +236,19 @@ def observation_evidence(db: Session, obs: Observation) -> dict:
     }
 
 
+def _hint_similarity(left: dict | None, right: dict | None) -> float:
+    left_vec = (left or {}).get("vector")
+    right_vec = (right or {}).get("vector")
+    if isinstance(left_vec, list) and isinstance(right_vec, list) and left_vec and right_vec:
+        size = min(len(left_vec), len(right_vec))
+        dot = sum(float(left_vec[i]) * float(right_vec[i]) for i in range(size))
+        left_norm = sum(float(left_vec[i]) ** 2 for i in range(size)) ** 0.5
+        right_norm = sum(float(right_vec[i]) ** 2 for i in range(size)) ** 0.5
+        if left_norm and right_norm:
+            return float(dot / (left_norm * right_norm))
+    return centroid_similarity(left, right)
+
+
 def merge_hints(db: Session, obs: Observation) -> list[dict]:
     others = list(
         db.scalars(
@@ -228,7 +263,7 @@ def merge_hints(db: Session, obs: Observation) -> list[dict]:
     )
     hints = []
     for other in others:
-        score = centroid_similarity(obs.tfidf_centroid, other.tfidf_centroid)
+        score = _hint_similarity(obs.tfidf_centroid, other.tfidf_centroid)
         if score <= 0:
             left_quotes = [
                 m.quote_text or ""
@@ -270,14 +305,34 @@ def _after_change(db: Session, obs: Observation) -> None:
     refresh_highlights(db, obs.workspace_id, obs.project_id, lookback_days=obs.lookback_days)
 
 
-def rename_observation(db: Session, obs: Observation, title: str, actor_id: UUID, reason: str) -> dict:
-    before = snapshot_observation(db, obs)
-    obs.title = title
-    db.flush()
-    after = snapshot_observation(db, obs)
-    write_revision(db, obs=obs, action="rename", before=before, after=after, actor_id=actor_id, reason=reason)
-    _after_change(db, obs)
-    return serialize_observation(db, obs)
+def rename_observation(
+    db: Session,
+    obs: Observation,
+    title: str | None,
+    actor_id: UUID,
+    reason: str,
+    lookback_days: int | None = None,
+) -> dict:
+    _call_rpc(
+        db,
+        """
+        select public.observation_patch(
+          :workspace_id, :project_id, :obs_id, :actor_id, :reason, :title, :lookback_days
+        )
+        """,
+        {
+            "workspace_id": str(obs.workspace_id),
+            "project_id": str(obs.project_id),
+            "obs_id": str(obs.obs_id),
+            "actor_id": str(actor_id),
+            "reason": reason,
+            "title": title,
+            "lookback_days": lookback_days,
+        },
+    )
+    refreshed = resolve_observation(db, obs.workspace_id, obs.project_id, obs.obs_id)
+    _after_change(db, refreshed)
+    return serialize_observation(db, refreshed)
 
 
 def link_feedback(
@@ -318,6 +373,7 @@ def link_feedback(
     db.flush()
     after = snapshot_observation(db, obs)
     write_revision(db, obs=obs, action="link", before=before, after=after, actor_id=actor_id, reason=reason)
+    db.execute(text("select public.observation_refresh_count(:obs_id)"), {"obs_id": str(obs.obs_id)})
     _after_change(db, obs)
     return serialize_observation(db, obs)
 
@@ -332,92 +388,66 @@ def merge_observations(
     actor_id: UUID,
     reason: str,
 ) -> dict:
-    source = resolve_observation(db, workspace_id, project_id, source_id)
-    target = resolve_observation(db, workspace_id, project_id, target_id)
-    if source.obs_id == target.obs_id:
-        raise HTTPException(status_code=400, detail="Cannot merge an observation into itself")
-    if source.theme_id != target.theme_id:
-        raise HTTPException(status_code=400, detail="Observations must share a theme")
-    if (source.dataset_type or "owned") != (target.dataset_type or "owned"):
-        raise HTTPException(status_code=400, detail="Owned and competitor observations cannot be merged")
-    before = {"source": snapshot_observation(db, source), "target": snapshot_observation(db, target)}
-    target_members = {
-        row.feedback_id: row
-        for row in db.scalars(select(ObservationMember).where(ObservationMember.obs_id == target.obs_id))
-    }
-    source_members = list(db.scalars(select(ObservationMember).where(ObservationMember.obs_id == source.obs_id)))
-    for member in source_members:
-        existing = target_members.get(member.feedback_id)
-        if existing is None:
-            db.add(
-                ObservationMember(
-                    workspace_id=workspace_id,
-                    project_id=project_id,
-                    obs_id=target.obs_id,
-                    feedback_id=member.feedback_id,
-                    quote_text=member.quote_text,
-                    aspect_label_id=member.aspect_label_id,
-                    excluded=member.excluded,
-                )
-            )
-        else:
-            existing.excluded = bool(existing.excluded and member.excluded)
-            if not existing.quote_text:
-                existing.quote_text = member.quote_text
-    source.status = "merged"
-    alias = db.get(ObservationAlias, source.obs_id)
-    if alias is None:
-        db.add(
-            ObservationAlias(
-                workspace_id=workspace_id,
-                project_id=project_id,
-                old_obs_id=source.obs_id,
-                new_obs_id=target.obs_id,
-            )
+    result = _call_rpc(
+        db,
+        """
+        select public.observation_merge(
+          :workspace_id, :project_id, :source_id, :target_id, :actor_id, :reason
         )
-    else:
-        alias.new_obs_id = target.obs_id
-    db.flush()
-    after = {"source": snapshot_observation(db, source), "target": snapshot_observation(db, target)}
-    write_revision(db, obs=target, action="merge", before=before, after=after, actor_id=actor_id, reason=reason)
+        """,
+        {
+            "workspace_id": str(workspace_id),
+            "project_id": str(project_id),
+            "source_id": str(source_id),
+            "target_id": str(target_id),
+            "actor_id": str(actor_id),
+            "reason": reason,
+        },
+    )
+    target = resolve_observation(db, workspace_id, project_id, target_id)
     _after_change(db, target)
     payload = serialize_observation(db, target)
-    payload["merged_from"] = str(source.obs_id)
+    payload["merged_from"] = str(result.get("merged_from") or source_id)
     payload["unique_count"] = unique_member_count(db, target.obs_id)
+    payload["revision_id"] = str(result.get("revision_id")) if result.get("revision_id") else None
     return payload
 
 
-def exclude_snippet(db: Session, obs: Observation, feedback_id: UUID, actor_id: UUID, reason: str) -> dict:
-    member = db.scalar(
-        select(ObservationMember).where(
-            ObservationMember.obs_id == obs.obs_id,
-            ObservationMember.feedback_id == feedback_id,
+def exclude_snippet(
+    db: Session,
+    obs: Observation,
+    feedback_id: UUID,
+    actor_id: UUID,
+    reason: str,
+    excluded: bool = True,
+) -> dict:
+    result = _call_rpc(
+        db,
+        """
+        select public.observation_exclude_snippet(
+          :workspace_id, :project_id, :obs_id, :feedback_id, :actor_id, :reason, :excluded
         )
+        """,
+        {
+            "workspace_id": str(obs.workspace_id),
+            "project_id": str(obs.project_id),
+            "obs_id": str(obs.obs_id),
+            "feedback_id": str(feedback_id),
+            "actor_id": str(actor_id),
+            "reason": reason,
+            "excluded": excluded,
+        },
     )
-    if member is None:
-        raise HTTPException(status_code=404, detail="Snippet membership not found")
-    before = snapshot_observation(db, obs)
-    member.excluded = True
-    db.flush()
-    after = snapshot_observation(db, obs)
-    write_revision(db, obs=obs, action="exclude", before=before, after=after, actor_id=actor_id, reason=reason)
-    _after_change(db, obs)
-    item = db.get(FeedbackItem, feedback_id)
-    payload = serialize_observation(db, obs)
-    payload["raw_feedback_present"] = item is not None
+    refreshed = resolve_observation(db, obs.workspace_id, obs.project_id, obs.obs_id)
+    _after_change(db, refreshed)
+    payload = serialize_observation(db, refreshed)
+    payload["raw_feedback_present"] = bool(result.get("raw_feedback_present"))
+    payload["revision_id"] = str(result.get("revision_id")) if result.get("revision_id") else None
     return payload
 
 
 def set_lookback(db: Session, obs: Observation, lookback_days: int, actor_id: UUID, reason: str) -> dict:
-    if lookback_days < 1 or lookback_days > 365:
-        raise HTTPException(status_code=400, detail="lookback_days must be between 1 and 365")
-    before = snapshot_observation(db, obs)
-    obs.lookback_days = lookback_days
-    db.flush()
-    after = snapshot_observation(db, obs)
-    write_revision(db, obs=obs, action="lookback", before=before, after=after, actor_id=actor_id, reason=reason)
-    _after_change(db, obs)
-    return serialize_observation(db, obs)
+    return rename_observation(db, obs, None, actor_id, reason, lookback_days=lookback_days)
 
 
 def _restore_snapshot(db: Session, workspace_id: UUID, project_id: UUID, snap: dict) -> Observation:
@@ -470,28 +500,27 @@ def rollback_revision(
     actor_id: UUID,
     reason: str,
 ) -> dict:
-    obs = resolve_observation(db, workspace_id, project_id, obs_id)
-    revision = db.get(ObservationRevision, rev_id)
-    if revision is None or revision.workspace_id != workspace_id or revision.project_id != project_id:
-        raise HTTPException(status_code=404, detail="Revision not found")
-    before_now = snapshot_observation(db, obs)
-    before = revision.before_json or {}
-    if revision.action == "merge" and "target" in before:
-        target = _restore_snapshot(db, workspace_id, project_id, before["target"])
-        source = _restore_snapshot(db, workspace_id, project_id, before["source"])
-        alias = db.get(ObservationAlias, source.obs_id)
-        if alias is not None:
-            db.delete(alias)
-        db.flush()
-        after = snapshot_observation(db, target)
-        write_revision(db, obs=target, action="rollback", before=before_now, after=after, actor_id=actor_id, reason=reason)
-        _after_change(db, target)
-        return serialize_observation(db, target)
-    restored = _restore_snapshot(db, workspace_id, project_id, before if "observation" in before else before_now)
-    after = snapshot_observation(db, restored)
-    write_revision(db, obs=restored, action="rollback", before=before_now, after=after, actor_id=actor_id, reason=reason)
+    result = _call_rpc(
+        db,
+        """
+        select public.observation_rollback(
+          :workspace_id, :project_id, :obs_id, :rev_id, :actor_id, :reason
+        )
+        """,
+        {
+            "workspace_id": str(workspace_id),
+            "project_id": str(project_id),
+            "obs_id": str(obs_id),
+            "rev_id": str(rev_id),
+            "actor_id": str(actor_id),
+            "reason": reason,
+        },
+    )
+    restored = resolve_observation(db, workspace_id, project_id, UUID(str(result.get("id") or obs_id)))
     _after_change(db, restored)
-    return serialize_observation(db, restored)
+    payload = serialize_observation(db, restored)
+    payload["revision_id"] = str(result.get("revision_id")) if result.get("revision_id") else None
+    return payload
 
 
 def list_revisions(db: Session, obs: Observation) -> list[dict]:

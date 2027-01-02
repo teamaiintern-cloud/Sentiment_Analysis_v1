@@ -13,6 +13,7 @@ load_dotenv(ROOT / ".env")
 os.environ.setdefault("PII_VAULT_KEY", base64.urlsafe_b64encode(os.urandom(32)).decode("ascii"))
 os.environ.setdefault("TRANSLATION_PROVIDER", "gemini")
 os.environ.setdefault("LLM_PROVIDER", "gemini")
+os.environ.setdefault("TRANSCRIPTION_PROVIDER", "groq")
 os.environ.setdefault("GEMINI_MODEL", "gemini-3.5-flash-lite")
 
 from app.core.auth import SessionContext, get_session
@@ -21,10 +22,15 @@ from app.core.db import get_session_factory
 from app.features.pii_redaction.engine import PLACEHOLDER_RE
 from app.features.sentiment.local_nlp import classify_text_local, compute_overall_sentiment, score_polarity
 from app.main import app
-from app.models import FeedbackSource, Project, TaxonomyVersion, User, Workspace
-from app.providers.base import ClassificationLLMResult, TranslationResult
+from app.models import FeedbackSource, Project, TaxonomyVersion, User, VoiceRecording, Workspace
+from app.providers.base import ClassificationLLMResult, TranscriptSegment, TranscriptionResult, TranslationResult
 from app.providers.gemini.classifier import GeminiClassifier
+from app.providers.gemini.transcriber import GeminiTranscriber
 from app.providers.gemini.translator import GeminiTranslator
+from app.providers.groq.transcriber import GroqTranscriber
+from app.providers.openai.transcriber import OpenAITranscriber
+
+os.environ["TRANSCRIPTION_PROVIDER"] = "groq"
 
 
 @pytest.fixture(scope="session")
@@ -111,19 +117,46 @@ def mock_gemini_providers(monkeypatch, request):
             completion_tokens=64,
         )
 
+    def fake_transcribe(self, audio_bytes, mime_type, language_hint=None):
+        text = "Ali called 0300-5551234 about the jacket. Fast delivery, but the zipper broke."
+        return TranscriptionResult(
+            text=text,
+            language="en",
+            segments=[
+                TranscriptSegment(text="Ali called 0300-5551234 about the jacket.", start_ms=0, end_ms=1800),
+                TranscriptSegment(text="Fast delivery, but the zipper broke.", start_ms=1800, end_ms=4200),
+            ],
+            provider="groq",
+            model="whisper-large-v3",
+            status="complete",
+        )
+
     monkeypatch.setattr(GeminiTranslator, "translate", fake_translate)
     monkeypatch.setattr(GeminiClassifier, "classify_feedback", fake_classify)
     monkeypatch.setattr(GeminiClassifier, "is_configured", lambda self: True)
+    monkeypatch.setattr(GroqTranscriber, "transcribe", fake_transcribe)
+    monkeypatch.setattr(OpenAITranscriber, "transcribe", fake_transcribe)
+    monkeypatch.setattr(GeminiTranscriber, "transcribe", fake_transcribe)
 
 
 def _fast_cleanup_tenant(db, workspace_id, project_id, user_id):
     # Remove any locally saved upload files created during this test
-    paths = db.scalars(
-        select(FeedbackSource.file_path).where(
-            FeedbackSource.workspace_id == workspace_id,
-            FeedbackSource.file_path.is_not(None),
-        )
-    ).all()
+    paths = list(
+        db.scalars(
+            select(FeedbackSource.file_path).where(
+                FeedbackSource.workspace_id == workspace_id,
+                FeedbackSource.file_path.is_not(None),
+            )
+        ).all()
+    )
+    paths.extend(
+        db.scalars(
+            select(VoiceRecording.object_key).where(
+                VoiceRecording.workspace_id == workspace_id,
+                VoiceRecording.object_key.is_not(None),
+            )
+        ).all()
+    )
     for p in paths:
         try:
             fp = Path(p)
@@ -166,11 +199,13 @@ def _fast_cleanup_tenant(db, workspace_id, project_id, user_id):
                 DELETE FROM tenant_threshold_configs WHERE workspace_id = w;
                 DELETE FROM aspect_labels WHERE workspace_id = w;
                 DELETE FROM signal_labels WHERE workspace_id = w;
-                DELETE FROM qa_tasks WHERE workspace_id = w;
-                DELETE FROM product_returns WHERE workspace_id = w;
-                DELETE FROM product_order_cohorts WHERE workspace_id = w;
-                DELETE FROM eligible_order_cohorts WHERE workspace_id = w;
                 DELETE FROM feedback_product_links WHERE workspace_id = w;
+                DELETE FROM qa_inspection_events WHERE workspace_id = w;
+                DELETE FROM qa_inspections WHERE workspace_id = w;
+                DELETE FROM product_return_items WHERE workspace_id = w;
+                DELETE FROM product_returns WHERE workspace_id = w;
+                DELETE FROM return_import_errors WHERE workspace_id = w;
+                DELETE FROM competitor_products WHERE workspace_id = w;
                 DELETE FROM competitor_datasets WHERE workspace_id = w;
                 DELETE FROM routing_suggestions WHERE workspace_id = w;
                 DELETE FROM routing_rules WHERE workspace_id = w;
@@ -181,6 +216,8 @@ def _fast_cleanup_tenant(db, workspace_id, project_id, user_id):
                 DELETE FROM translation_glossary_terms WHERE workspace_id = w;
                 DELETE FROM import_errors WHERE workspace_id = w;
                 DELETE FROM feedback_items WHERE workspace_id = w;
+                DELETE FROM voice_transcripts WHERE workspace_id = w;
+                DELETE FROM voice_recordings WHERE workspace_id = w;
                 DELETE FROM product_catalog_skus WHERE workspace_id = w;
                 DELETE FROM product_categories WHERE workspace_id = w;
                 DELETE FROM pii_rules WHERE workspace_id = w;

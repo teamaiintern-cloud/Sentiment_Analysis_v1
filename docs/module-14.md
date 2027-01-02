@@ -10,6 +10,20 @@ Every ingested or re-analyzed feedback item finishes cleanly with `analysis_stat
 - **Resilient Verbatim Quote Binding:** `bind_quote_resilient()` performs exact match -> case-insensitive match -> whitespace-normalized substring match -> best lexical clause overlap so valid LLM aspect quotes never fail validation into a review queue.
 - **Transient LLM Retries & Safe Local Fallback:** Gemini API calls retry with bounded backoff on transient errors. If the LLM provider is unconfigured or errors after retries, the pipeline safely finalizes with local NLP labels and records the fallback reason in `pipeline_trace` while still completing cleanly (`status = "COMPLETED"`). Only an unrecoverable system exception could produce `FAILED`.
 
+## How text is broken into chunks
+
+Sentiment analysis does **not** cut text into a fixed character or token size. `analyze_clauses()` in `backend/app/features/sentiment/local_nlp.py` builds chunks in this order:
+
+1. **Unicode normalize** curly quotes and dashes so offsets stay stable.
+2. **Sentence split** with spaCy `en_core_web_sm`.
+3. **Contrast split** on `but`, `however`, `although`, `yet`, `except`, `though`, `whereas`, `lekin`, `magar`.
+4. **Comma split** when a sentence or contrast part contains `, `.
+5. **Optional `and` split** only when both sides map to different taxonomy themes, for example `feels cheap and doesn't fit well`.
+
+Example: `"Fast delivery, but the jacket zipper broke on day one"` becomes two chunks: `"Fast delivery"` and `"the jacket zipper broke on day one"`.
+
+Whisper audio windows (~30 seconds) and Whisper transcript segments are a different layer. After redaction, the full redacted transcript is ingested as one feedback item, then this clause splitter runs. Fixed-size chunks (for example 80 or 160 characters) would often mix opposite opinions in one chunk and weaken aspect labels. The current clause rules match how mixed reviews are written.
+
 ## Complete Multi-Label Output (14.1 & 14.2)
 
 For every analyzed feedback item, Module 14 produces and persists:

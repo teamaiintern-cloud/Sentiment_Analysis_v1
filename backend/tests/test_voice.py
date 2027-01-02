@@ -5,7 +5,7 @@ from sqlalchemy import select
 
 from app.models import FeedbackItem, VoiceTranscript
 from app.providers.base import TranscriptSegment, TranscriptionResult
-from app.providers.gemini.transcriber import GeminiTranscriber
+from app.providers.groq.transcriber import GroqTranscriber, MissingGroqKey
 
 
 def _wav_bytes() -> bytes:
@@ -52,6 +52,7 @@ def test_transcript_is_redacted_before_save(client, db, tenant):
         )
     )
     assert item is not None
+    assert item.analysis_status == "COMPLETED"
     labels = client.get(f"/v1/sentiment/items/{item.id}/labels")
     assert labels.status_code == 200, labels.text
     assert labels.json()["labels"]
@@ -61,7 +62,7 @@ def test_failed_transcription_stays_failed(client, db, tenant, monkeypatch):
     def boom(self, audio_bytes, mime_type, language_hint=None):
         raise RuntimeError("chunk failed")
 
-    monkeypatch.setattr(GeminiTranscriber, "transcribe", boom)
+    monkeypatch.setattr(GroqTranscriber, "transcribe", boom)
     response = client.post(
         "/v1/voice/recordings",
         data={"consent_granted": "true", "permission_granted": "true"},
@@ -83,3 +84,26 @@ def test_failed_transcription_stays_failed(client, db, tenant, monkeypatch):
     assert rows
     assert all(row.status == "FAILED" for row in rows)
     assert all(row.redacted_text is None for row in rows)
+
+
+def test_missing_groq_key_returns_503(client, monkeypatch):
+    def missing(self, audio_bytes, mime_type, language_hint=None):
+        raise MissingGroqKey("Groq transcriber is not configured: missing env var GROQ_API_KEY")
+
+    monkeypatch.setattr(GroqTranscriber, "transcribe", missing)
+    response = client.post(
+        "/v1/voice/recordings",
+        data={"consent_granted": "true", "permission_granted": "true"},
+        files={"file": ("clip.wav", io.BytesIO(_wav_bytes()), "audio/wav")},
+    )
+    assert response.status_code == 503, response.text
+    assert "GROQ_API_KEY" in response.json()["detail"]
+
+
+def test_voice_upload_requires_consent(client):
+    response = client.post(
+        "/v1/voice/recordings",
+        data={"consent_granted": "false", "permission_granted": "true"},
+        files={"file": ("clip.wav", io.BytesIO(_wav_bytes()), "audio/wav")},
+    )
+    assert response.status_code == 403, response.text

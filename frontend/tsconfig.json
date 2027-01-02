@@ -15,6 +15,5 @@
     "noUnusedLocals": false,
     "noUnusedParameters": false
   },
-  "include": ["src"],
-  "exclude": ["src/features/voice"]
+  "include": ["src"]
 }

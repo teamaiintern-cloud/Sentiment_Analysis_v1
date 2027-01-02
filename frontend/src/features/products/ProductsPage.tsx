@@ -20,7 +20,7 @@ import type {
   RollupSku,
   UnmappedMention,
 } from "../../lib/api/types";
-import { formatCount, formatDate, formatRate } from "../../lib/format";
+import { formatCount, formatDate } from "../../lib/format";
 
 export function ProductsPage() {
   const rollup = useApi<{
@@ -202,10 +202,9 @@ export function ProductsPage() {
     <div className="page">
       <div className="page-header">
         <div>
-          <h1>Multi-Brand Product Catalog &amp; Category Rollup (Module 13.5)</h1>
+          <h1>Products</h1>
           <p className="muted">
-            Organize owned feedback by Offering Type → Category → Brand / Company → SKU → Linked Feedbacks.
-            Multi-product reviews attribute each aspect clause to its own SKU without cross-polluting sentiment.
+            Keep each product SKU with its brand, variant, and size so reviews can be mapped to the right item.
           </p>
         </div>
       </div>
@@ -236,10 +235,10 @@ export function ProductsPage() {
 
       <div className="tabs">
         <button className={`tab ${tab === "rollup" ? "active" : ""}`} type="button" onClick={() => setTab("rollup")}>
-          1. Category → Brand → SKU Rollup
+          Products by category
         </button>
         <button className={`tab ${tab === "catalog" ? "active" : ""}`} type="button" onClick={() => setTab("catalog")}>
-          2. Manage Categories, SKUs &amp; Aliases
+          Manage SKUs
         </button>
       </div>
 
@@ -347,9 +346,6 @@ export function ProductsPage() {
                           <OfferingChip value={cat.offering_type || "physical_product"} />
                           <span className="chip">{cat.sku_count} SKUs</span>
                           <span className="chip">{cat.feedback_count} feedbacks</span>
-                          <span className="chip">
-                            Return rate: {formatRate(cat.return_rate, cat.return_rate_status)}
-                          </span>
                         </div>
                         <div className="pill-row" style={{ marginTop: 6 }}>
                           <SentimentChip value={`positive: ${cat.sentiment_split.positive}`} />
@@ -387,8 +383,7 @@ export function ProductsPage() {
                                   <th>Product &amp; Aliases</th>
                                   <th>Feedbacks</th>
                                   <th>Per-SKU Sentiment</th>
-                                  <th>Top Aspects / Defects</th>
-                                  <th>Return Rate</th>
+                                  <th>Top Aspects</th>
                                   <th></th>
                                 </tr>
                               </thead>
@@ -414,20 +409,7 @@ export function ProductsPage() {
                                         {s.top_aspects.map((a) => (
                                           <ThemeChip key={a.theme_id} value={`${a.theme_id} (${a.count})`} />
                                         ))}
-                                        {s.defect_tags.map((d) => (
-                                          <span className="chip negative" key={d.defect_code}>
-                                            defect: {d.defect_code} ({d.count})
-                                          </span>
-                                        ))}
                                       </div>
-                                    </td>
-                                    <td>
-                                      {formatRate(s.return_rate, s.return_rate_status)}
-                                      {s.eligible_orders != null ? (
-                                        <div className="small muted">
-                                          {s.returned_orders}/{s.eligible_orders}
-                                        </div>
-                                      ) : null}
                                     </td>
                                     <td>
                                       <button className="btn-secondary" type="button" onClick={() => setSelectedSku(s)}>

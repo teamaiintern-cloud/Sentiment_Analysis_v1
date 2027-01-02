@@ -1,4 +1,4 @@
-"""Tests for SKU visibility, Product Catalog & Category Rollups, QA Tasks, and Isolated Competitor Benchmark (Module 13.5)."""
+"""Tests for SKU visibility, Product Catalog & Category Rollups, and Isolated Competitor Benchmark."""
 
 from app.providers.gemini.client import GeminiClient
 
@@ -105,8 +105,7 @@ def test_multi_sku_visibility_category_grouping_and_live_reassignment(client):
     assert listed_after[it2["id"]]["category_name"] == "Winter Collection"
 
 
-def test_qa_task_lifecycle_and_competitor_isolation_benchmark(client):
-    # Log owned feedback + return + QA task
+def test_catalog_and_competitor_isolation_benchmark(client):
     fb = client.post(
         "/v1/feedback/imports",
         json={
@@ -116,30 +115,11 @@ def test_qa_task_lifecycle_and_competitor_isolation_benchmark(client):
         },
     )
     assert fb.status_code == 200, fb.text
-    fb_id = fb.json()["items"][0]["id"]
 
-    qa = client.post(
-        "/v1/feedback/qa-tasks",
-        json={
-            "sku": "SKU-QA-1",
-            "defect_code": "broken_zipper",
-            "title": "Audit zipper batch quality",
-            "description": "Multiple reports of broken zippers",
-            "evidence_feedback_ids": [fb_id],
-        },
-    )
-    assert qa.status_code == 200, qa.text
-    task = qa.json()
-    assert task["sku"] == "SKU-QA-1"
-    assert task["status"] == "open"
-    assert len(task["evidence_quotes"]) == 1
+    owned_rollup = client.get("/v1/catalog/rollup").json()
+    owned_count = sum(owned_rollup["by_offering_type"].values())
+    assert owned_count == 1
 
-    updated = client.patch(f"/v1/feedback/qa-tasks/{task['id']}", json={"status": "in_progress"})
-    assert updated.status_code == 200 and updated.json()["status"] == "in_progress"
-    resolved = client.patch(f"/v1/feedback/qa-tasks/{task['id']}", json={"status": "resolved"})
-    assert resolved.status_code == 200 and resolved.json()["status"] == "resolved"
-
-    # Import competitor reviews -> must stay strictly isolated from owned totals and catalog rollup
     comp = client.post(
         "/v1/feedback/competitors/import",
         json={
@@ -152,14 +132,15 @@ def test_qa_task_lifecycle_and_competitor_isolation_benchmark(client):
     )
     assert comp.status_code == 200, comp.text
 
-    compare = client.get("/v1/returns/competitors/compare")
+    owned_rollup_after = client.get("/v1/catalog/rollup").json()
+    assert sum(owned_rollup_after["by_offering_type"].values()) == owned_count
+
+    compare = client.get("/v1/feedback/competitors/compare")
     assert compare.status_code == 200, compare.text
     cbody = compare.json()
     assert cbody["n_owned"] == 1
     assert cbody["n_competitor"] == 2
     assert cbody["owned"]["feedback_count"] == 1
     assert cbody["competitor"]["feedback_count"] == 2
-    assert cbody["competitor"]["return_rate"] is None
-    assert cbody["competitor"]["return_rate_status"] == "Unavailable"
     assert sum(cbody["owned"]["sentiment_split"].values()) == 1
     assert sum(cbody["competitor"]["sentiment_split"].values()) == 2

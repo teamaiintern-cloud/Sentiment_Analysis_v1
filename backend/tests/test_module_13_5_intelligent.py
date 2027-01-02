@@ -1,4 +1,4 @@
-"""Comprehensive multi-brand & edge-case test suite for Module 13.5 (Scenarios A-G)."""
+"""Comprehensive multi-brand & edge-case test suite for Module 13.5 (Scenarios A-E, G)."""
 
 from __future__ import annotations
 
@@ -301,145 +301,6 @@ def test_scenario_d_unmapped_mention_and_one_click_sku_mapping(client):
     assert any(l["sku_code"] == "SKU-NP-BPK03" and l["match_source"] == "local_entity_ruler" for l in links2)
 
 
-def test_scenario_f_cohorts_idempotent_returns_nlp_defects_and_qa_tasks(client):
-    _seed_multibrand_catalog(client)
-    local_files_to_clean: list[dict | None] = []
-
-    try:
-        # 1. Create order cohort: SKU-NP-JKT01 -> 400 eligible orders
-        coh = client.post(
-            "/v1/feedback/returns/cohorts",
-            json={
-                "sku": "SKU-NP-JKT01",
-                "cohort_start": "2026-01-01",
-                "cohort_end": "2026-12-31",
-                "channel": "all",
-                "eligible_orders": 400,
-            },
-        )
-        assert coh.status_code == 200, coh.text
-        assert coh.json()["accepted"] == 1
-
-        # 2. Import 40 returns via CSV (broken_zipper, size L)
-        csv_buf = io.StringIO()
-        writer = csv.DictWriter(
-            csv_buf,
-            fieldnames=["order_id", "sku", "variant", "size", "defect_code", "returned_at", "return_reason_text"],
-        )
-        writer.writeheader()
-        for i in range(1, 41):
-            writer.writerow(
-                {
-                    "order_id": f"ORD-JKT-{i:03d}",
-                    "sku": "SKU-NP-JKT01",
-                    "variant": "Navy",
-                    "size": "L",
-                    "defect_code": "broken_zipper",
-                    "returned_at": "2026-06-15T10:00:00Z",
-                    "return_reason_text": "Zipper snapped on first wear." if i == 1 else "",
-                }
-            )
-        csv_bytes = csv_buf.getvalue().encode("utf-8")
-
-        imp1 = client.post(
-            "/v1/feedback/returns/import",
-            files={"file": ("np_jkt_returns.csv", csv_bytes, "text/csv")},
-        )
-        assert imp1.status_code == 200, imp1.text
-        b1 = imp1.json()
-        local_files_to_clean.append(b1.get("file_metadata"))
-        assert b1["accepted"] == 40
-        assert b1["updated"] == 0
-        assert b1["file_metadata"]["stored_locally"] is True
-
-        # Exact 40 / 400 = 10.0% deterministic return rate
-        sum1 = client.get("/v1/feedback/returns/summary?sku=SKU-NP-JKT01").json()
-        assert sum1["returned_orders"] == 40
-        assert sum1["eligible_orders"] == 400
-        assert sum1["return_rate"] == 10.0
-        assert sum1["return_rate_pct"] == 10.0
-        assert sum1["return_rate_status"] == "ok"
-
-        # 3. Re-import exact same CSV -> 0 duplicates (all 40 updated in place!)
-        imp2 = client.post(
-            "/v1/feedback/returns/import",
-            files={"file": ("np_jkt_returns_retry.csv", csv_bytes, "text/csv")},
-        )
-        assert imp2.status_code == 200, imp2.text
-        b2 = imp2.json()
-        local_files_to_clean.append(b2.get("file_metadata"))
-        assert b2["accepted"] == 40
-        assert b2["updated"] == 40
-
-        sum2 = client.get("/v1/feedback/returns/summary?sku=SKU-NP-JKT01").json()
-        assert sum2["returned_orders"] == 40
-        assert sum2["return_rate"] == 10.0
-
-        # 4. Import 5 returns for SKU-VS-HDP01 with NO cohort + omitted defect_code + PII in return reason
-        hdp_rows = [
-            {
-                "order_id": f"ORD-HDP-{i:03d}",
-                "sku": "SKU-VS-HDP01",
-                "variant": "Matte Black",
-                "returned_at": "2026-06-18T12:00:00Z",
-                "return_reason_text": "Contact sarah.ahmed@example.com — battery died and won't turn on!" if i == 1 else "",
-            }
-            for i in range(1, 6)
-        ]
-        imp_hdp = client.post("/v1/feedback/returns/import", json={"returns": hdp_rows})
-        assert imp_hdp.status_code == 200, imp_hdp.text
-        assert imp_hdp.json()["accepted"] == 5
-
-        sum_hdp = client.get("/v1/feedback/returns/summary?sku=SKU-VS-HDP01").json()
-        assert sum_hdp["returned_orders"] == 5
-        assert sum_hdp["eligible_orders"] is None
-        assert sum_hdp["return_rate"] is None
-        assert sum_hdp["return_rate_status"] == "Unavailable"
-
-        # Verify PII redacted + NLP defect inferred (defective_hardware / inferred_nlp)
-        hdp_returns = client.get("/v1/feedback/returns?sku=SKU-VS-HDP01").json()["returns"]
-        with_reason = next(r for r in hdp_returns if r["comment_redacted"])
-        assert "sarah.ahmed@example.com" not in with_reason["comment_redacted"]
-        assert "[EMAIL_" in with_reason["comment_redacted"]
-        assert with_reason["defect_code"] == "defective_hardware"
-        assert with_reason["defect_source"] == "inferred_nlp"
-
-        # Verify linked feedback row has record_type='return'
-        fb_items = {it["id"]: it for it in client.get("/v1/feedback/items").json()["items"]}
-        assert fb_items[with_reason["feedback_id"]]["record_type"] == "return"
-
-        # 5. Open QA Task for SKU-NP-JKT01 (broken_zipper) -> auto-attaches 10.0% rate + linked returns & redacted quote
-        qa = client.post(
-            "/v1/feedback/qa-tasks",
-            json={
-                "sku": "SKU-NP-JKT01",
-                "defect_code": "broken_zipper",
-                "severity": "high",
-                "title": "Audit Aero Jacket zipper supplier batch",
-                "description": "10% return spike on size L Navy",
-            },
-        )
-        assert qa.status_code == 200, qa.text
-        task = qa.json()
-        assert task["severity"] == "high"
-        assert task["status"] == "open"
-        assert task["return_rate_pct"] == 10.0
-        assert len(task["linked_return_ids"]) > 0
-        assert len(task["evidence_quotes"]) >= 1
-        assert task["resolved_at"] is None
-
-        p1 = client.patch(f"/v1/feedback/qa-tasks/{task['id']}", json={"status": "in_progress"})
-        assert p1.status_code == 200 and p1.json()["status"] == "in_progress"
-        assert p1.json()["resolved_at"] is None
-
-        p2 = client.patch(f"/v1/feedback/qa-tasks/{task['id']}", json={"status": "resolved"})
-        assert p2.status_code == 200 and p2.json()["status"] == "resolved"
-        assert p2.json()["resolved_at"] is not None
-    finally:
-        for fm in local_files_to_clean:
-            _cleanup_local_file(fm)
-
-
 def test_scenario_g_isolated_competitor_brands_and_aligned_benchmark(client):
     _seed_multibrand_catalog(client)
 
@@ -511,15 +372,13 @@ def test_scenario_g_isolated_competitor_brands_and_aligned_benchmark(client):
     )
     assert comp2.status_code == 200, comp2.text
 
-    # HARD ISOLATION CHECK: Owned rollup & owned return totals MUST NOT change at all!
+    # HARD ISOLATION CHECK: Owned rollup totals MUST NOT change after competitor import.
     owned_rollup_after = client.get("/v1/catalog/rollup").json()
     assert sum(owned_rollup_after["by_offering_type"].values()) == owned_count_before
-    ret_summary = client.get("/v1/feedback/returns/summary").json()
-    assert ret_summary["owned_feedback_total"] == owned_count_before
 
     # Aligned comparison: NorthPeak Outerwear vs RivalWear (2026-06-01 .. 2026-06-30, web)
     cmp_rw = client.get(
-        "/v1/returns/competitors/compare",
+        "/v1/feedback/competitors/compare",
         params={
             "competitor_name": "RivalWear",
             "category_name": "Outerwear & Jackets",
@@ -532,16 +391,13 @@ def test_scenario_g_isolated_competitor_brands_and_aligned_benchmark(client):
     rw_body = cmp_rw.json()
     assert rw_body["n_owned"] == 1
     assert rw_body["n_competitor"] == 2
-    assert rw_body["competitor"]["return_rate"] is None
-    assert rw_body["competitor"]["competitor_return_rate"] is None
-    assert rw_body["competitor"]["return_rate_status"] == "Unavailable"
     assert len(rw_body["competitors_by_name"]) == 1
     assert rw_body["competitors_by_name"][0]["competitor_name"] == "RivalWear"
     assert len(rw_body["small_sample_notes"]) >= 1
 
     # Aligned comparison: VoltSound Audio vs AudioMax
     cmp_am = client.get(
-        "/v1/returns/competitors/compare",
+        "/v1/feedback/competitors/compare",
         params={
             "competitor_name": "AudioMax",
             "category_name": "Electronics & Audio",

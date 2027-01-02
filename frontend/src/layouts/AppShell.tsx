@@ -8,6 +8,7 @@ const GROUPS = [
     items: [
       ["/overview", "Overview"],
       ["/import", "Ingest Feedback"],
+      ["/voice", "Voice"],
       ["/feedback", "Feedback & Sentiment"],
       ["/pipeline", "Pipeline Trace"],
       ["/privacy", "PII Vault & Privacy"],
@@ -23,11 +24,11 @@ const GROUPS = [
     ],
   },
   {
-    label: "Products & 13.5",
+    label: "Products",
     items: [
-      ["/products", "Products & Catalog"],
-      ["/returns", "Returns & QA Tasks"],
-      ["/competitors", "Competitor Benchmark"],
+      ["/products", "Products"],
+      ["/returns", "Returns & QA"],
+      ["/competitors", "Competitor intelligence"],
     ],
   },
   {
@@ -77,7 +78,7 @@ export function AppShell({
           </button>
           <div>
             <strong>{session.workspace_name || "Workspace"}</strong>
-            <div className="small muted">{session.project_name || "Project"} · Modules 13 &amp; 14</div>
+            <div className="small muted">{session.project_name || "Project"}</div>
           </div>
           <div className="spacer" />
           <div className="small">{session.email || "Signed in"}</div>

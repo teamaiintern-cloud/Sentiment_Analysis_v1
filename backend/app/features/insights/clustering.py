@@ -236,6 +236,7 @@ def rebuild_observations(
                         excluded=False,
                     )
                 )
+            obs.unique_count = len(members_seen)
             created.append(str(obs.obs_id))
     db.flush()
     return {

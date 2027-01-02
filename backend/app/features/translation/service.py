@@ -16,7 +16,7 @@ from sqlalchemy import or_, select
 from sqlalchemy.orm import Session
 
 from app.features.pii_redaction.engine import PLACEHOLDER_RE, redact_text
-from app.features.translation.language import LanguageGuess, detect_language
+from app.features.translation.language import LanguageGuess, detect_language, normalize_language_code
 from app.models import FeedbackTranslationCache, TranslationGlossaryTerm
 from app.providers.base import Translator
 from app.providers.registry import get_translator
@@ -144,7 +144,8 @@ def translate_redacted_text(
     translator: Translator | None = None,
     source_lang: str | None = None,
 ) -> TranslationOutcome:
-    guess = LanguageGuess(source_lang, 1.0) if source_lang else detect_language(redacted_text)
+    normalized_lang = normalize_language_code(source_lang)
+    guess = LanguageGuess(normalized_lang, 1.0) if normalized_lang else detect_language(redacted_text)
 
     # STRICT ENGLISH BYPASS RULE: never call any translation engine when detected language is 'en'.
     if guess.lang == "en":

@@ -1,672 +1,562 @@
-import { useState, type FormEvent } from "react";
-import { BrandChip, CategoryChip, SeverityChip, SkuChip } from "../../components/ui/Chips";
+import { useMemo, useState, type FormEvent } from "react";
 import { EmptyState, ErrorState, LoadingState } from "../../components/ui/States";
 import { api } from "../../lib/api/client";
 import { useApi } from "../../lib/api/hooks";
-import type { ImportErrorRow, ProductOrderCohort, QaTask } from "../../lib/api/types";
-import { formatCount, formatDate, formatRate } from "../../lib/format";
+import type { ProductCatalogSku } from "../../lib/api/types";
+import { formatCount, formatDay } from "../../lib/format";
+
+type ReturnItem = {
+  id: string;
+  return_id: string;
+  sku_id: string | null;
+  sku_code: string | null;
+  product_name: string | null;
+  brand: string | null;
+  category_name: string | null;
+  variant: string | null;
+  size: string | null;
+  quantity: number;
+  customer_reason: string | null;
+  return_reason_code: string | null;
+  reason_category: string | null;
+  defect_code: string | null;
+  qa_confirmed_defect_code: string | null;
+  item_status: string;
+  feedback_id: string | null;
+  linked_feedback: { id: string; text: string | null; overall_sentiment: string | null } | null;
+  inspection: Inspection | null;
+};
+
+type Inspection = {
+  id: string;
+  return_item_id: string;
+  inspection_status: string;
+  qa_result: string | null;
+  confirmed_defect_code: string | null;
+  qa_notes: string | null;
+  disposition: string | null;
+  history?: { action: string; created_at: string | null }[];
+  item?: ReturnItem | null;
+};
 
 type ReturnRow = {
   id: string;
-  sku: string;
-  order_id?: string | null;
-  variant: string | null;
-  size: string | null;
-  defect_code: string | null;
-  defect_source?: string | null;
-  returned_at: string | null;
-  comment_redacted: string | null;
+  external_return_id: string;
+  order_id: string | null;
+  return_date: string | null;
+  return_status: string;
+  source: string;
+  items: ReturnItem[];
 };
 
-type Summary = {
-  return_rate: number | null;
-  return_rate_pct?: number | null;
-  return_rate_status: string;
-  return_rate_note?: string | null;
-  n: number;
-  returned_orders: number;
-  eligible_orders: number | null;
-  by_sku?: {
-    sku: string;
-    product_name: string | null;
-    brand?: string | null;
-    category_name: string;
-    returned_orders: number;
-    eligible_orders: number | null;
-    n: number;
-    return_rate: number | null;
-    return_rate_status: string;
-    return_rate_note?: string | null;
-  }[];
-  by_brand?: {
-    brand: string;
-    returned_orders: number;
-    eligible_orders: number | null;
-    n: number;
-    return_rate: number | null;
-    return_rate_status: string;
-  }[];
-  by_category?: {
-    category_name: string;
-    returned_orders: number;
-    eligible_orders: number | null;
-    n: number;
-    return_rate: number | null;
-    return_rate_status: string;
-  }[];
-  by_variant_defect?: {
-    sku: string;
-    product_name: string | null;
-    brand: string | null;
-    variant: string | null;
-    size: string | null;
-    defect_code: string;
-    return_count: number;
-    inferred_count: number;
-  }[];
+type Analytics = {
+  total_returns: number;
+  total_returned_units: number;
+  most_common_return_reason: string | null;
+  qa_confirmed_defects: number;
+  pending_inspections: number;
+  return_reasons: Record<string, number>;
+  by_sku: Record<string, number>;
+  by_category: Record<string, number>;
+  by_brand: Record<string, number>;
+  reported_defects: Record<string, number>;
+  qa_confirmed_defect_breakdown: Record<string, number>;
+  qa_status: Record<string, number>;
+  dispositions: Record<string, number>;
+  trend: { date: string; return_count: number }[];
+  return_rate_note: string;
 };
 
-const DEFECT_CODES = [
-  "broken_zipper",
-  "stitching_defect",
-  "runs_small",
-  "runs_large",
-  "material_quality",
-  "damaged_in_transit",
-  "wrong_item",
-  "missing_parts",
-  "defective_hardware",
-  "other",
-];
+const TABS = ["overview", "list", "import", "unmapped", "qa", "analytics"] as const;
 
 export function ReturnsPage() {
-  const summary = useApi<Summary>("/v1/feedback/returns/summary");
-  const returns = useApi<{ returns: ReturnRow[] }>("/v1/feedback/returns");
-  const cohorts = useApi<{ cohorts: ProductOrderCohort[] }>("/v1/feedback/returns/cohorts");
-  const qaTasks = useApi<{ tasks: QaTask[] }>("/v1/feedback/qa-tasks");
-
-  const [tab, setTab] = useState<"returns" | "cohorts" | "qa">("returns");
-  const [result, setResult] = useState<{ accepted: number; updated?: number; rejected: number; errors: ImportErrorRow[] } | null>(null);
+  const [tab, setTab] = useState<(typeof TABS)[number]>("overview");
+  const [q, setQ] = useState("");
+  const [sku, setSku] = useState("");
+  const [reason, setReason] = useState("");
+  const [brand, setBrand] = useState("");
+  const [startDate, setStartDate] = useState("");
+  const [endDate, setEndDate] = useState("");
+  const [category, setCategory] = useState("");
+  const [qaStatus, setQaStatus] = useState("");
+  const [defectType, setDefectType] = useState("");
+  const [page, setPage] = useState(1);
+  const [mapReturnId, setMapReturnId] = useState("");
+  const [mapSkuCol, setMapSkuCol] = useState("");
+  const [mapReasonCol, setMapReasonCol] = useState("");
+  const [selectedId, setSelectedId] = useState<string | null>(null);
   const [error, setError] = useState("");
   const [msg, setMsg] = useState("");
-  const [busy, setBusy] = useState(false);
+  const [importResult, setImportResult] = useState<Record<string, unknown> | null>(null);
 
-  // Cohort form
-  const [cSku, setCSku] = useState("");
-  const [cStart, setCStart] = useState(new Date(new Date().getFullYear(), new Date().getMonth(), 1).toISOString().slice(0, 10));
-  const [cEnd, setCEnd] = useState(new Date().toISOString().slice(0, 10));
-  const [cChannel, setCChannel] = useState("all");
-  const [cEligible, setCEligible] = useState("");
+  const listUrl = useMemo(() => {
+    const params = new URLSearchParams();
+    if (q.trim()) params.set("q", q.trim());
+    if (sku.trim()) params.set("sku", sku.trim());
+    if (reason.trim()) params.set("reason", reason.trim());
+    if (brand.trim()) params.set("brand", brand.trim());
+    if (category.trim()) params.set("category_name", category.trim());
+    if (qaStatus.trim()) params.set("qa_status", qaStatus.trim());
+    if (defectType.trim()) params.set("defect_type", defectType.trim());
+    if (startDate) params.set("start_date", startDate);
+    if (endDate) params.set("end_date", endDate);
+    params.set("page", String(page));
+    params.set("page_size", "25");
+    return `/v1/returns?${params.toString()}`;
+  }, [q, sku, reason, brand, category, qaStatus, defectType, startDate, endDate, page]);
 
-  // Manual return form
-  const [mSku, setMSku] = useState("");
-  const [mCategory, setMCategory] = useState("");
-  const [mDefect, setMDefect] = useState("");
-  const [mVariant, setMVariant] = useState("");
-  const [mSize, setMSize] = useState("");
-  const [mOrderId, setMOrderId] = useState("");
-  const [mReason, setMReason] = useState("");
+  const analyticsUrl = useMemo(() => {
+    const params = new URLSearchParams();
+    if (sku.trim()) params.set("sku", sku.trim());
+    if (reason.trim()) params.set("reason", reason.trim());
+    if (brand.trim()) params.set("brand", brand.trim());
+    if (category.trim()) params.set("category_name", category.trim());
+    if (qaStatus.trim()) params.set("qa_status", qaStatus.trim());
+    if (defectType.trim()) params.set("defect_type", defectType.trim());
+    if (startDate) params.set("start_date", startDate);
+    if (endDate) params.set("end_date", endDate);
+    const qs = params.toString();
+    return qs ? `/v1/returns/analytics?${qs}` : "/v1/returns/analytics";
+  }, [sku, reason, brand, category, qaStatus, defectType, startDate, endDate]);
 
-  // QA Task form
-  const [qaSku, setQaSku] = useState("");
-  const [qaDefect, setQaDefect] = useState("broken_zipper");
-  const [qaSeverity, setQaSeverity] = useState<"low" | "medium" | "high" | "critical">("high");
-  const [qaTitle, setQaTitle] = useState("");
-  const [qaDesc, setQaDesc] = useState("");
+  const analytics = useApi<Analytics>(analyticsUrl);
+  const listed = useApi<{ total: number; returns: ReturnRow[] }>(listUrl);
+  const unmapped = useApi<{ items: ReturnItem[] }>("/v1/returns/unmapped");
+  const inspections = useApi<{ inspections: Inspection[] }>("/v1/returns/inspections");
+  const skus = useApi<{ skus: ProductCatalogSku[] }>("/v1/catalog/skus");
+  const detail = useApi<ReturnRow>(selectedId ? `/v1/returns/${selectedId}` : null);
 
   function reloadAll() {
-    summary.reload();
-    returns.reload();
-    cohorts.reload();
-    qaTasks.reload();
+    analytics.reload();
+    listed.reload();
+    unmapped.reload();
+    inspections.reload();
+    if (selectedId) detail.reload();
   }
 
-  function openQaFromRollup(sku: string, defectCode: string | null) {
-    setQaSku(sku);
-    setQaDefect(defectCode && defectCode !== "unspecified" ? defectCode : "other");
-    setQaTitle(`Investigate ${defectCode || "returns"} on ${sku}`);
-    setTab("qa");
-  }
-
-  async function saveCohort(event: FormEvent) {
-    event.preventDefault();
-    if (!cSku.trim() || !cEligible.trim()) return;
-    setBusy(true);
-    setError("");
-    setMsg("");
-    try {
-      await api("/v1/feedback/returns/cohorts", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          sku: cSku.trim(),
-          cohort_start: cStart,
-          cohort_end: cEnd,
-          channel: cChannel.trim() || "all",
-          eligible_orders: Number(cEligible),
-        }),
-      });
-      setCSku("");
-      setCEligible("");
-      setMsg("Order cohort saved (idempotent upsert).");
-      reloadAll();
-    } catch (err) {
-      setError((err as Error).message);
-    } finally {
-      setBusy(false);
-    }
-  }
-
-  async function uploadCohorts(event: FormEvent<HTMLFormElement>) {
-    event.preventDefault();
-    const file = (event.currentTarget.elements.namedItem("cohort_file") as HTMLInputElement).files?.[0];
-    if (!file) return;
-    const body = new FormData();
-    body.append("file", file);
-    setBusy(true);
-    setError("");
-    setMsg("");
-    try {
-      const res = await api<{ accepted: number; rejected: number }>("/v1/feedback/returns/cohorts", { method: "POST", body });
-      setMsg(`Imported ${res.accepted} cohorts (${res.rejected} rejected).`);
-      reloadAll();
-    } catch (err) {
-      setError((err as Error).message);
-    } finally {
-      setBusy(false);
-    }
-  }
-
-  async function submitManualReturn(event: FormEvent) {
-    event.preventDefault();
-    if (!mSku.trim()) return;
-    setBusy(true);
-    setError("");
-    setMsg("");
-    try {
-      const payload: Record<string, unknown> = {
-        sku: mSku.trim(),
-        category_name: mCategory.trim() || undefined,
-        defect_code: mDefect.trim() || undefined,
-        variant: mVariant.trim() || undefined,
-        size: mSize.trim() || undefined,
-        order_id: mOrderId.trim() || undefined,
-        return_reason_text: mReason.trim() || undefined,
-        auto_register_sku: true,
-      };
-      const res = await api<{ accepted: number; updated?: number; rejected: number; errors: ImportErrorRow[] }>("/v1/feedback/returns/import", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify(payload),
-      });
-      setResult(res);
-      setMReason("");
-      setMOrderId("");
-      setMsg("Return recorded and analyzed through PII + Translation + Sentiment pipeline.");
-      reloadAll();
-    } catch (err) {
-      setError((err as Error).message);
-    } finally {
-      setBusy(false);
-    }
-  }
-
-  async function uploadReturns(event: FormEvent<HTMLFormElement>) {
+  async function upload(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
     const form = event.currentTarget;
     const file = (form.elements.namedItem("file") as HTMLInputElement).files?.[0];
-    const catalog = (form.elements.namedItem("catalog") as HTMLInputElement).files?.[0];
-    const cohortFile = (form.elements.namedItem("cohorts") as HTMLInputElement).files?.[0];
     if (!file) return;
     const body = new FormData();
     body.append("file", file);
-    if (catalog) body.append("catalog_file", catalog);
-    if (cohortFile) body.append("cohorts_file", cohortFile);
-    setBusy(true);
+    const preview = (form.elements.namedItem("preview") as HTMLInputElement).checked;
+    if (preview) body.append("dry_run", "true");
+    const mapping: Record<string, string> = {};
+    if (mapReturnId.trim()) mapping.external_return_id = mapReturnId.trim();
+    if (mapSkuCol.trim()) mapping.sku = mapSkuCol.trim();
+    if (mapReasonCol.trim()) mapping.customer_reason = mapReasonCol.trim();
+    if (Object.keys(mapping).length) body.append("column_map", JSON.stringify(mapping));
     setError("");
     setMsg("");
     try {
-      setResult(await api("/v1/feedback/returns/import", { method: "POST", body }));
+      const result = await api<Record<string, unknown>>("/v1/returns/import", { method: "POST", body });
+      setImportResult(result);
+      setMsg(preview ? "Preview complete. No records were saved." : "Import finished.");
+      if (!preview) reloadAll();
+    } catch (err) {
+      setError((err as Error).message);
+    }
+  }
+
+  async function mapSku(itemId: string, skuId: string) {
+    setError("");
+    try {
+      await api(`/v1/returns/unmapped/${itemId}/map`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ sku_id: skuId }),
+      });
+      setMsg("SKU mapped. The item is ready for QA.");
       reloadAll();
     } catch (err) {
       setError((err as Error).message);
-    } finally {
-      setBusy(false);
     }
   }
 
-  async function createQa(event: FormEvent) {
-    event.preventDefault();
-    if (!qaSku.trim() || !qaTitle.trim()) return;
+  async function startInspection(returnId: string, itemId: string) {
     setError("");
-    setMsg("");
     try {
-      await api("/v1/feedback/qa-tasks", {
+      await api(`/v1/returns/${returnId}/inspections`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          sku: qaSku.trim(),
-          defect_code: qaDefect.trim() || null,
-          severity: qaSeverity,
-          title: qaTitle.trim(),
-          description: qaDesc.trim() || null,
-        }),
+        body: JSON.stringify({ return_item_id: itemId }),
       });
-      setQaTitle("");
-      setQaDesc("");
-      setMsg("QA follow-up task created with auto-attached return rate and redacted evidence.");
-      qaTasks.reload();
+      setMsg("Inspection started.");
+      reloadAll();
     } catch (err) {
       setError((err as Error).message);
     }
   }
 
-  async function patchTask(taskId: string, patch: { status?: string; severity?: string }) {
+  async function saveInspection(event: FormEvent<HTMLFormElement>, inspectionId: string) {
+    event.preventDefault();
+    const form = event.currentTarget;
+    const payload = {
+      inspection_status: (form.elements.namedItem("inspection_status") as HTMLSelectElement).value,
+      qa_result: (form.elements.namedItem("qa_result") as HTMLSelectElement).value || null,
+      confirmed_defect_code: (form.elements.namedItem("confirmed_defect_code") as HTMLInputElement).value || null,
+      disposition: (form.elements.namedItem("disposition") as HTMLSelectElement).value || null,
+      qa_notes: (form.elements.namedItem("qa_notes") as HTMLTextAreaElement).value || null,
+    };
     setError("");
     try {
-      await api(`/v1/feedback/qa-tasks/${taskId}`, {
+      await api(`/v1/returns/inspections/${inspectionId}`, {
         method: "PATCH",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify(patch),
+        body: JSON.stringify(payload),
       });
-      qaTasks.reload();
+      setMsg("Inspection saved.");
+      reloadAll();
     } catch (err) {
       setError((err as Error).message);
     }
   }
 
-  if (summary.loading || returns.loading || cohorts.loading || qaTasks.loading) {
-    return <div className="page"><LoadingState /></div>;
+  async function linkFeedback(returnId: string, itemId: string, feedbackId: string) {
+    setError("");
+    try {
+      await api(`/v1/returns/${returnId}`, {
+        method: "PATCH",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ items: [{ id: itemId, feedback_id: feedbackId || null }] }),
+      });
+      setMsg("Feedback link updated. The return and the review stay separate records.");
+      reloadAll();
+    } catch (err) {
+      setError((err as Error).message);
+    }
   }
-  if (summary.error || returns.error || cohorts.error || qaTasks.error) {
-    return <div className="page"><ErrorState message={summary.error || returns.error || cohorts.error || qaTasks.error} /></div>;
+
+  async function correctReason(returnId: string, itemId: string, code: string) {
+    setError("");
+    try {
+      await api(`/v1/returns/${returnId}`, {
+        method: "PATCH",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ items: [{ id: itemId, return_reason_code: code }] }),
+      });
+      setMsg("Return reason updated. The original customer wording is unchanged.");
+      reloadAll();
+    } catch (err) {
+      setError((err as Error).message);
+    }
   }
+
+  const loading = analytics.loading || listed.loading;
+  if (loading && !analytics.data) return <div className="page"><LoadingState /></div>;
+  if (analytics.error) return <div className="page"><ErrorState message={analytics.error} /></div>;
+
+  const a = analytics.data;
+  const selected = detail.data;
 
   return (
     <div className="page">
       <div className="page-header">
         <div>
-          <h1>Physical Returns, Order Cohorts &amp; QA Tasks (Module 13.5)</h1>
+          <h1>Returns and QA</h1>
           <p className="muted">
-            Deterministic formula: <code>100.0 * distinct_returned_orders / eligible_orders</code>. Shows{" "}
-            <strong>Unavailable — add order cohort</strong> (never 0%) when denominator is missing or zero.
-            Re-importing the same <code>(order_id, sku)</code> updates idempotently without double-counting.
+            Operational return records stay separate from customer reviews. Counts below are return counts, not return rates.
           </p>
         </div>
       </div>
 
-      <div className="grid cols-4">
-        <div className="card">
-          <div className="muted">Overall Owned Return Rate</div>
-          <div className="metric">{formatRate(summary.data?.return_rate, summary.data?.return_rate_status)}</div>
-          {summary.data?.return_rate_note ? <div className="small muted">{summary.data.return_rate_note}</div> : null}
-        </div>
-        <div className="card">
-          <div className="muted">Eligible Orders (n)</div>
-          <div className="metric">{formatCount(summary.data?.n)}</div>
-        </div>
-        <div className="card">
-          <div className="muted">Returned Orders</div>
-          <div className="metric">{formatCount(summary.data?.returned_orders)}</div>
-        </div>
-        <div className="card">
-          <div className="muted">Open QA Tasks</div>
-          <div className="metric">
-            {formatCount((qaTasks.data?.tasks || []).filter((t) => t.status !== "resolved").length)}
-          </div>
-        </div>
-      </div>
-
-      <div className="tabs">
-        <button className={`tab ${tab === "returns" ? "active" : ""}`} type="button" onClick={() => setTab("returns")}>
-          1. Returns &amp; Deterministic Rates
-        </button>
-        <button className={`tab ${tab === "cohorts" ? "active" : ""}`} type="button" onClick={() => setTab("cohorts")}>
-          2. Order Cohorts ({(cohorts.data?.cohorts || []).length})
-        </button>
-        <button className={`tab ${tab === "qa" ? "active" : ""}`} type="button" onClick={() => setTab("qa")}>
-          3. QA Tasks ({(qaTasks.data?.tasks || []).length})
-        </button>
+      <div className="tabs" style={{ marginBottom: 16 }}>
+        {TABS.map((name) => (
+          <button key={name} className={`tab ${tab === name ? "active" : ""}`} type="button" onClick={() => setTab(name)}>
+            {name === "qa" ? "QA inspections" : name[0].toUpperCase() + name.slice(1)}
+          </button>
+        ))}
       </div>
 
       {error ? <ErrorState message={error} /> : null}
       {msg ? <p className="ok-text">{msg}</p> : null}
 
-      {tab === "cohorts" ? (
+      {tab === "overview" ? (
         <>
-          <div className="grid cols-2">
-            <form className="card" onSubmit={saveCohort}>
-              <h2>Add / Update Order Cohort</h2>
-              <div className="grid cols-2">
-                <div className="field">
-                  <label>SKU</label>
-                  <input value={cSku} onChange={(e) => setCSku(e.target.value)} placeholder="e.g. SKU-NP-JKT01" required />
-                </div>
-                <div className="field">
-                  <label>Eligible Orders (Denominator)</label>
-                  <input type="number" min="0" value={cEligible} onChange={(e) => setCEligible(e.target.value)} placeholder="e.g. 400" required />
-                </div>
-              </div>
-              <div className="grid cols-3">
-                <div className="field">
-                  <label>Cohort Start</label>
-                  <input type="date" value={cStart} onChange={(e) => setCStart(e.target.value)} required />
-                </div>
-                <div className="field">
-                  <label>Cohort End</label>
-                  <input type="date" value={cEnd} onChange={(e) => setCEnd(e.target.value)} required />
-                </div>
-                <div className="field">
-                  <label>Channel</label>
-                  <input value={cChannel} onChange={(e) => setCChannel(e.target.value)} placeholder="all / web / store" />
-                </div>
-              </div>
-              <button className="btn" type="submit" disabled={busy}>Save Order Cohort</button>
-            </form>
-
-            <form className="card" onSubmit={uploadCohorts}>
-              <h2>Bulk Upload Cohorts (CSV / JSON)</h2>
-              <p className="small muted">
-                Columns: <code>sku</code>, <code>cohort_start</code>, <code>cohort_end</code>, <code>eligible_orders</code>, optional <code>channel</code>.
-                Raw files save locally in <code>backend/storage/uploads/</code>.
-              </p>
-              <div className="field">
-                <label>Cohorts CSV / JSON</label>
-                <input name="cohort_file" type="file" accept=".csv,.json" required />
-              </div>
-              <button className="btn" type="submit" disabled={busy}>Upload Cohorts</button>
-            </form>
+          <div className="grid cols-4">
+            <div className="card"><div className="muted">Total returns</div><div className="metric">{formatCount(a?.total_returns)}</div></div>
+            <div className="card"><div className="muted">Returned units</div><div className="metric">{formatCount(a?.total_returned_units)}</div></div>
+            <div className="card"><div className="muted">Most common reason</div><div className="metric" style={{ fontSize: 18 }}>{a?.most_common_return_reason || "—"}</div></div>
+            <div className="card"><div className="muted">Pending inspections</div><div className="metric">{formatCount(a?.pending_inspections)}</div></div>
           </div>
-
-          <div className="card table-wrap">
-            <h2>Registered Order Cohorts</h2>
-            <table>
-              <thead><tr><th>SKU</th><th>Product</th><th>Window</th><th>Channel</th><th>Eligible Orders</th></tr></thead>
-              <tbody>
-                {(cohorts.data?.cohorts || []).map((ch) => (
-                  <tr key={ch.id}>
-                    <td><SkuChip sku={ch.sku} /></td>
-                    <td>{ch.product_name || "—"}</td>
-                    <td>{ch.cohort_start || "—"} → {ch.cohort_end || "—"}</td>
-                    <td>{ch.channel}</td>
-                    <td><strong>{formatCount(ch.eligible_orders)}</strong></td>
-                  </tr>
-                ))}
-              </tbody>
-            </table>
-            {!(cohorts.data?.cohorts || []).length ? (
-              <EmptyState title="No order cohorts yet" next="Add eligible order cohorts above to compute deterministic return rates." />
-            ) : null}
+          <div className="card">
+            <h2>QA-confirmed defects</h2>
+            <div className="metric">{formatCount(a?.qa_confirmed_defects)}</div>
+            <p className="small muted">{a?.return_rate_note}</p>
           </div>
         </>
       ) : null}
 
-      {tab === "returns" ? (
+      {tab === "list" ? (
         <>
-          <div className="grid cols-2">
-            <form className="card" onSubmit={submitManualReturn}>
-              <h2>Log Manual Return</h2>
-              <div className="grid cols-2">
-                <div className="field">
-                  <label>SKU</label>
-                  <input value={mSku} onChange={(e) => setMSku(e.target.value)} placeholder="e.g. SKU-NP-JKT01" required />
-                </div>
-                <div className="field">
-                  <label>Defect Code (leave blank to infer via NLP)</label>
-                  <input list="defect-options" value={mDefect} onChange={(e) => setMDefect(e.target.value)} placeholder="auto-inferred if blank" />
-                  <datalist id="defect-options">
-                    {DEFECT_CODES.map((c) => <option key={c} value={c} />)}
-                  </datalist>
-                </div>
-              </div>
-              <div className="grid cols-3">
-                <div className="field">
-                  <label>Order ID (for dedup)</label>
-                  <input value={mOrderId} onChange={(e) => setMOrderId(e.target.value)} placeholder="ORD-1001" />
-                </div>
-                <div className="field">
-                  <label>Variant</label>
-                  <input value={mVariant} onChange={(e) => setMVariant(e.target.value)} placeholder="Navy" />
-                </div>
-                <div className="field">
-                  <label>Size</label>
-                  <input value={mSize} onChange={(e) => setMSize(e.target.value)} placeholder="L" />
-                </div>
-              </div>
-              <div className="field">
-                <label>Category (optional)</label>
-                <input value={mCategory} onChange={(e) => setMCategory(e.target.value)} placeholder="Outerwear & Jackets" />
-              </div>
-              <div className="field">
-                <label>Return Reason Text (PII-redacted &amp; analyzed)</label>
-                <textarea value={mReason} onChange={(e) => setMReason(e.target.value)} placeholder="The zipper broke after two days of use." />
-              </div>
-              <button className="btn" type="submit" disabled={busy}>Record Return</button>
-            </form>
-
-            <form className="card" onSubmit={uploadReturns}>
-              <h2>Bulk Upload Returns (CSV / JSON)</h2>
-              <div className="field"><label>Returns CSV/JSON</label><input name="file" type="file" required /></div>
-              <div className="field"><label>Catalog CSV/JSON (optional)</label><input name="catalog" type="file" /></div>
-              <div className="field"><label>Cohorts CSV/JSON (optional)</label><input name="cohorts" type="file" /></div>
-              <button className="btn" type="submit" disabled={busy}>Import Returns</button>
-              {result ? (
-                <div style={{ marginTop: 10 }}>
-                  <p className="small">
-                    Accepted {result.accepted} (updated {result.updated ?? 0}). Rejected {result.rejected}.
-                  </p>
-                  {(result.errors || []).map((row, index) => (
-                    <p className="small error-text" key={`${row.row_number}-${index}`}>{row.error_code}: {row.error_reason}</p>
-                  ))}
-                </div>
-              ) : null}
-            </form>
+          <div className="card">
+            <div className="filter-bar">
+              <input placeholder="Search return ID, SKU, reason" value={q} onChange={(e) => setQ(e.target.value)} />
+              <input placeholder="SKU" value={sku} onChange={(e) => setSku(e.target.value)} />
+              <input placeholder="Brand" value={brand} onChange={(e) => setBrand(e.target.value)} />
+              <input placeholder="Reason code" value={reason} onChange={(e) => setReason(e.target.value)} />
+              <input placeholder="Category" value={category} onChange={(e) => { setCategory(e.target.value); setPage(1); }} />
+              <input placeholder="QA status" value={qaStatus} onChange={(e) => { setQaStatus(e.target.value); setPage(1); }} />
+              <input placeholder="Defect type" value={defectType} onChange={(e) => { setDefectType(e.target.value); setPage(1); }} />
+              <input type="date" value={startDate} onChange={(e) => setStartDate(e.target.value)} />
+              <input type="date" value={endDate} onChange={(e) => setEndDate(e.target.value)} />
+            </div>
           </div>
-
-          {(summary.data?.by_sku?.length || summary.data?.by_brand?.length || summary.data?.by_category?.length) ? (
-            <div className="grid cols-2">
-              <div className="card table-wrap">
-                <h2>Return Rate by SKU</h2>
-                <table>
-                  <thead><tr><th>SKU</th><th>Brand / Category</th><th>Returned / Eligible</th><th>Rate</th><th></th></tr></thead>
-                  <tbody>
-                    {(summary.data?.by_sku || []).map((row) => (
-                      <tr key={row.sku}>
-                        <td><SkuChip sku={row.sku} /></td>
-                        <td>
-                          <div className="pill-row">
-                            <BrandChip name={row.brand} />
-                            <CategoryChip name={row.category_name} />
-                          </div>
-                        </td>
-                        <td>{row.returned_orders} / {row.eligible_orders ?? "—"}</td>
-                        <td>
-                          <strong>{formatRate(row.return_rate, row.return_rate_status)}</strong>
-                          {row.return_rate_note ? <div className="small muted">{row.return_rate_note}</div> : null}
-                        </td>
-                        <td>
-                          <button className="btn-secondary" type="button" onClick={() => openQaFromRollup(row.sku, null)}>
-                            Open QA Task
-                          </button>
-                        </td>
-                      </tr>
-                    ))}
-                  </tbody>
-                </table>
-              </div>
-              <div className="card table-wrap">
-                <h2>Return Rate by Brand &amp; Category</h2>
-                <table>
-                  <thead><tr><th>Brand</th><th>Returned / Eligible</th><th>Rate</th></tr></thead>
-                  <tbody>
-                    {(summary.data?.by_brand || []).map((row) => (
-                      <tr key={row.brand}>
-                        <td><BrandChip name={row.brand} /></td>
-                        <td>{row.returned_orders} / {row.eligible_orders ?? "—"}</td>
-                        <td><strong>{formatRate(row.return_rate, row.return_rate_status)}</strong></td>
-                      </tr>
-                    ))}
-                  </tbody>
-                </table>
-                <table style={{ marginTop: 12 }}>
-                  <thead><tr><th>Category</th><th>Returned / Eligible</th><th>Rate</th></tr></thead>
-                  <tbody>
-                    {(summary.data?.by_category || []).map((row) => (
-                      <tr key={row.category_name}>
-                        <td><CategoryChip name={row.category_name} /></td>
-                        <td>{row.returned_orders} / {row.eligible_orders ?? "—"}</td>
-                        <td><strong>{formatRate(row.return_rate, row.return_rate_status)}</strong></td>
-                      </tr>
-                    ))}
-                  </tbody>
-                </table>
-              </div>
-            </div>
-          ) : null}
-
-          {(summary.data?.by_variant_defect || []).length ? (
-            <div className="card table-wrap">
-              <h2>Variant / Size / Defect Breakdown</h2>
-              <table>
-                <thead><tr><th>SKU</th><th>Brand</th><th>Variant / Size</th><th>Defect</th><th>Returns</th><th></th></tr></thead>
-                <tbody>
-                  {(summary.data?.by_variant_defect || []).map((row, idx) => (
-                    <tr key={`${row.sku}-${row.variant}-${row.size}-${row.defect_code}-${idx}`}>
-                      <td><SkuChip sku={row.sku} /></td>
-                      <td><BrandChip name={row.brand} /></td>
-                      <td>{[row.variant, row.size].filter(Boolean).join(" / ") || "—"}</td>
-                      <td>
-                        <span className="chip negative">{row.defect_code}</span>
-                        {row.inferred_count > 0 ? <span className="small muted"> ({row.inferred_count} NLP-inferred)</span> : null}
-                      </td>
-                      <td><strong>{row.return_count}</strong></td>
-                      <td>
-                        <button
-                          className="btn-secondary"
-                          type="button"
-                          onClick={() => openQaFromRollup(row.sku, row.defect_code)}
-                        >
-                          Open QA Task
-                        </button>
-                      </td>
-                    </tr>
-                  ))}
-                </tbody>
-              </table>
-            </div>
-          ) : null}
-
           <div className="card table-wrap">
-            <h2>Owned Return Records</h2>
             <table>
-              <thead><tr><th>SKU</th><th>Order ID</th><th>Variant / Size</th><th>Defect</th><th>Returned</th><th>Comment (Redacted)</th></tr></thead>
+              <thead>
+                <tr><th>Return ID</th><th>Product</th><th>SKU</th><th>Qty</th><th>Reason</th><th>Date</th><th>Status</th></tr>
+              </thead>
               <tbody>
-                {(returns.data?.returns || []).map((row) => (
-                  <tr key={row.id}>
-                    <td><SkuChip sku={row.sku} /></td>
-                    <td className="small"><code>{row.order_id || "—"}</code></td>
-                    <td>{[row.variant, row.size].filter(Boolean).join(" / ") || "—"}</td>
-                    <td>
-                      {row.defect_code ? <span className="chip negative">{row.defect_code}</span> : "—"}
-                      {row.defect_source === "inferred_nlp" ? <div className="small muted">inferred_nlp</div> : null}
-                    </td>
-                    <td>{formatDate(row.returned_at)}</td>
-                    <td>{row.comment_redacted ? <div className="quote">{row.comment_redacted}</div> : "—"}</td>
-                  </tr>
-                ))}
+                {(listed.data?.returns || []).flatMap((row) =>
+                  row.items.map((item) => (
+                    <tr key={item.id}>
+                      <td><button className="btn-secondary" type="button" onClick={() => setSelectedId(row.id)}>{row.external_return_id}</button></td>
+                      <td>{item.product_name || "Unmapped"}</td>
+                      <td>{item.sku_code}</td>
+                      <td>{item.quantity}</td>
+                      <td>{item.return_reason_code}</td>
+                      <td>{formatDay(row.return_date)}</td>
+                      <td>{item.item_status}</td>
+                    </tr>
+                  )),
+                )}
               </tbody>
             </table>
-            {!returns.data?.returns?.length ? <EmptyState title="No returns yet" next="Log a manual return or upload CSV/JSON returns above." /> : null}
+            {!listed.data?.returns.length ? <EmptyState title="No returns yet" next="Import a CSV or JSON return file." /> : null}
+            <div className="pager" style={{ marginTop: 12 }}>
+              <button className="btn-secondary" type="button" disabled={page <= 1} onClick={() => setPage((value) => Math.max(1, value - 1))}>Previous</button>
+              <span className="small muted">Page {page} · {listed.data?.total ?? 0} returns</span>
+              <button className="btn-secondary" type="button" disabled={(listed.data?.total ?? 0) <= page * 25} onClick={() => setPage((value) => value + 1)}>Next</button>
+            </div>
           </div>
+          {selected ? (
+            <div className="card">
+              <h2>Return {selected.external_return_id}</h2>
+              <p className="small muted">Order {selected.order_id || "—"} · {selected.return_status} · {selected.source}</p>
+              {selected.items.map((item) => (
+                <div key={item.id} className="card" style={{ marginTop: 12 }}>
+                  <p><strong>{item.product_name || "Unmapped product"}</strong> · {item.sku_code} · qty {item.quantity}</p>
+                  <p>Customer reason: {item.customer_reason || "—"}</p>
+                  <p>Normalized reason: {item.return_reason_code} ({item.reason_category})</p>
+                  <p>Inferred defect: {item.defect_code || "—"} · QA-confirmed defect: {item.qa_confirmed_defect_code || "—"}</p>
+                  <div className="grid cols-2">
+                    <div className="field">
+                      <label>Correct normalized reason</label>
+                      <input defaultValue={item.return_reason_code || ""} onBlur={(e) => e.target.value && correctReason(selected.id, item.id, e.target.value)} />
+                    </div>
+                    <div className="field">
+                      <label>Link owned feedback ID</label>
+                      <input defaultValue={item.feedback_id || ""} onBlur={(e) => linkFeedback(selected.id, item.id, e.target.value)} />
+                    </div>
+                  </div>
+                  {item.linked_feedback ? <p className="quote">{item.linked_feedback.text}</p> : <p className="small muted">No linked customer feedback.</p>}
+                  {item.inspection ? (
+                    <p className="small">Inspection: {item.inspection.inspection_status} · {item.inspection.qa_result || "no result yet"} · {item.inspection.disposition || "no disposition"}</p>
+                  ) : (
+                    <button className="btn" type="button" onClick={() => startInspection(selected.id, item.id)}>Start inspection</button>
+                  )}
+                </div>
+              ))}
+            </div>
+          ) : null}
         </>
+      ) : null}
+
+      {tab === "import" ? (
+        <form className="card" onSubmit={upload}>
+          <h2>Import returns</h2>
+          <p className="small muted">CSV or JSON. Unknown SKUs go to the unmapped queue. Catalog products are not created automatically.</p>
+          <div className="field">
+            <label>CSV or JSON file</label>
+            <input name="file" type="file" accept=".csv,.json" required />
+          </div>
+          <div className="grid cols-3">
+            <div className="field">
+              <label>Return ID column</label>
+              <input value={mapReturnId} onChange={(e) => setMapReturnId(e.target.value)} placeholder="external_return_id" />
+            </div>
+            <div className="field">
+              <label>SKU column</label>
+              <input value={mapSkuCol} onChange={(e) => setMapSkuCol(e.target.value)} placeholder="sku" />
+            </div>
+            <div className="field">
+              <label>Reason column</label>
+              <input value={mapReasonCol} onChange={(e) => setMapReasonCol(e.target.value)} placeholder="customer_reason" />
+            </div>
+          </div>
+          <label className="small"><input name="preview" type="checkbox" /> Preview only</label>
+          <div style={{ marginTop: 12 }}>
+            <button className="btn" type="submit">Import returns</button>
+          </div>
+          {importResult ? (
+            <div style={{ marginTop: 12 }}>
+              <p>Accepted {String(importResult.accepted)}. Unmapped {String(importResult.unmapped)}. Duplicates {String(importResult.duplicates)}. Rejected {String(importResult.rejected)}.</p>
+              {Array.isArray(importResult.preview) && importResult.preview.length ? (
+                <div className="table-wrap">
+                  <table>
+                    <thead><tr><th>Row</th><th>Return ID</th><th>SKU</th><th>Status</th></tr></thead>
+                    <tbody>
+                      {(importResult.preview as { row_number: number; external_return_id?: string; sku?: string; status?: string }[]).map((row) => (
+                        <tr key={row.row_number}><td>{row.row_number}</td><td>{row.external_return_id}</td><td>{row.sku}</td><td>{row.status}</td></tr>
+                      ))}
+                    </tbody>
+                  </table>
+                </div>
+              ) : null}
+              {Array.isArray(importResult.errors) && importResult.errors.length ? (
+                <ul>
+                  {(importResult.errors as { row_number: number; error_reason: string }[]).map((row, idx) => (
+                    <li key={idx}>Row {row.row_number}: {row.error_reason}</li>
+                  ))}
+                </ul>
+              ) : null}
+            </div>
+          ) : null}
+        </form>
+      ) : null}
+
+      {tab === "unmapped" ? (
+        <div className="card table-wrap">
+          <h2>Unmapped return SKUs</h2>
+          {(unmapped.data?.items || []).map((item) => (
+            <div key={item.id} className="grid cols-2" style={{ marginBottom: 12 }}>
+              <div>
+                <strong>{item.sku_code}</strong>
+                <div className="small muted">{item.customer_reason || "No customer reason"}</div>
+              </div>
+              <select defaultValue="" onChange={(e) => e.target.value && mapSku(item.id, e.target.value)}>
+                <option value="">Map to catalog SKU</option>
+                {(skus.data?.skus || []).map((row) => (
+                  <option key={row.id} value={row.id}>{row.sku} · {row.product_name}</option>
+                ))}
+              </select>
+            </div>
+          ))}
+          {!unmapped.data?.items.length ? <EmptyState title="No unmapped SKUs" next="Unknown SKUs from return imports appear here." /> : null}
+        </div>
       ) : null}
 
       {tab === "qa" ? (
         <div className="card">
-          <h2>QA Follow-Up Tasks</h2>
-          <form onSubmit={createQa} style={{ marginBottom: 14 }}>
-            <div className="grid cols-4">
-              <div className="field">
-                <label>SKU</label>
-                <input value={qaSku} onChange={(e) => setQaSku(e.target.value)} placeholder="SKU-NP-JKT01" required />
+          <h2>QA inspections</h2>
+          {(inspections.data?.inspections || []).map((row) => (
+            <form key={row.id} className="card" style={{ marginBottom: 12 }} onSubmit={(e) => saveInspection(e, row.id)}>
+              <p><strong>{row.item?.sku_code}</strong> · {row.item?.product_name} · {row.inspection_status}</p>
+              <p className="small">Customer claim: {row.item?.customer_reason || "—"} · reported {row.item?.return_reason_code}</p>
+              {row.inspection_status === "pending" && row.item ? (
+                <button className="btn-secondary" type="button" onClick={() => startInspection(row.item!.return_id, row.item!.id)}>Start inspection</button>
+              ) : null}
+              <div className="grid cols-2">
+                <div className="field">
+                  <label>Status</label>
+                  <select name="inspection_status" defaultValue={row.inspection_status === "pending" ? "in_progress" : row.inspection_status}>
+                    <option value="in_progress">in_progress</option>
+                    <option value="completed">completed</option>
+                  </select>
+                </div>
+                <div className="field">
+                  <label>QA result</label>
+                  <select name="qa_result" defaultValue={row.qa_result || ""}>
+                    <option value="">Select result</option>
+                    <option value="defect_confirmed">defect_confirmed</option>
+                    <option value="no_defect_found">no_defect_found</option>
+                    <option value="unable_to_verify">unable_to_verify</option>
+                    <option value="needs_further_inspection">needs_further_inspection</option>
+                  </select>
+                </div>
+                <div className="field">
+                  <label>Confirmed defect</label>
+                  <input name="confirmed_defect_code" defaultValue={row.confirmed_defect_code || row.item?.defect_code || ""} />
+                </div>
+                <div className="field">
+                  <label>Disposition</label>
+                  <select name="disposition" defaultValue={row.disposition || ""}>
+                    <option value="">Select disposition</option>
+                    <option value="repair">repair</option>
+                    <option value="replacement">replacement</option>
+                    <option value="refund">refund</option>
+                    <option value="restock">restock</option>
+                    <option value="scrap">scrap</option>
+                    <option value="return_to_customer">return_to_customer</option>
+                    <option value="other">other</option>
+                  </select>
+                </div>
               </div>
               <div className="field">
-                <label>Defect Code</label>
-                <input list="defect-options-qa" value={qaDefect} onChange={(e) => setQaDefect(e.target.value)} />
-                <datalist id="defect-options-qa">
-                  {DEFECT_CODES.map((c) => <option key={c} value={c} />)}
-                </datalist>
+                <label>QA notes</label>
+                <textarea name="qa_notes" defaultValue={row.qa_notes || ""} />
               </div>
-              <div className="field">
-                <label>Severity</label>
-                <select value={qaSeverity} onChange={(e) => setQaSeverity(e.target.value as "low" | "medium" | "high" | "critical")}>
-                  <option value="low">low</option>
-                  <option value="medium">medium</option>
-                  <option value="high">high</option>
-                  <option value="critical">critical</option>
-                </select>
-              </div>
-              <div className="field">
-                <label>Task Title</label>
-                <input value={qaTitle} onChange={(e) => setQaTitle(e.target.value)} placeholder="Inspect batch zipper supplier" required />
-              </div>
-            </div>
-            <div className="field">
-              <label>Notes (optional — verified return rate and redacted return/feedback evidence attach automatically)</label>
-              <input value={qaDesc} onChange={(e) => setQaDesc(e.target.value)} placeholder="Batch QA inspection notes" />
-            </div>
-            <button className="btn" type="submit">Open QA Task</button>
-          </form>
-
-          {(qaTasks.data?.tasks || []).length ? (
-            <div className="table-wrap">
-              <table>
-                <thead><tr><th>SKU / Defect / Severity</th><th>Task, Verified Rate &amp; Redacted Evidence</th><th>Status</th></tr></thead>
-                <tbody>
-                  {(qaTasks.data?.tasks || []).map((task) => (
-                    <tr key={task.id}>
-                      <td>
-                        <div className="pill-row">
-                          <SkuChip sku={task.sku} />
-                          {task.defect_code ? <span className="chip negative">{task.defect_code}</span> : null}
-                          <SeverityChip value={task.severity} />
-                        </div>
-                        {task.return_rate_pct != null ? (
-                          <div className="small muted" style={{ marginTop: 4 }}>
-                            Return rate: <strong>{task.return_rate_pct}%</strong>
-                          </div>
-                        ) : null}
-                        <div className="small muted">
-                          Returns: {(task.linked_return_ids || []).length} · Feedbacks: {(task.linked_feedback_ids || task.evidence_feedback_ids || []).length}
-                        </div>
-                      </td>
-                      <td>
-                        <strong>{task.title}</strong>
-                        {task.description ? <div className="small muted">{task.description}</div> : null}
-                        {(task.evidence_quotes || []).slice(0, 3).map((q, idx) => (
-                          <div className="quote small" key={`${q.feedback_id}-${idx}`}>{q.quote}</div>
-                        ))}
-                        {task.resolved_at ? (
-                          <div className="small ok-text">Resolved at {formatDate(task.resolved_at)}</div>
-                        ) : null}
-                      </td>
-                      <td>
-                        <select value={task.status} onChange={(e) => patchTask(task.id, { status: e.target.value })}>
-                          <option value="open">open</option>
-                          <option value="in_progress">in_progress</option>
-                          <option value="resolved">resolved</option>
-                        </select>
-                      </td>
-                    </tr>
-                  ))}
-                </tbody>
-              </table>
-            </div>
-          ) : (
-            <p className="small muted">No QA follow-up tasks open yet.</p>
-          )}
+              <button className="btn" type="submit">Save inspection</button>
+              {(row.history || []).length ? (
+                <p className="small muted">History: {(row.history || []).map((ev) => ev.action).join(" → ")}</p>
+              ) : null}
+            </form>
+          ))}
+          {!inspections.data?.inspections.length ? <EmptyState title="No inspections" next="Mapped returns create pending QA inspections." /> : null}
         </div>
       ) : null}
+
+      {tab === "analytics" ? (
+        <>
+          <div className="card">
+            <div className="filter-bar">
+              <input placeholder="SKU" value={sku} onChange={(e) => setSku(e.target.value)} />
+              <input placeholder="Brand" value={brand} onChange={(e) => setBrand(e.target.value)} />
+              <input placeholder="Reason code" value={reason} onChange={(e) => setReason(e.target.value)} />
+              <input placeholder="Category" value={category} onChange={(e) => setCategory(e.target.value)} />
+              <input placeholder="QA status" value={qaStatus} onChange={(e) => setQaStatus(e.target.value)} />
+              <input placeholder="Defect type" value={defectType} onChange={(e) => setDefectType(e.target.value)} />
+              <input type="date" value={startDate} onChange={(e) => setStartDate(e.target.value)} />
+              <input type="date" value={endDate} onChange={(e) => setEndDate(e.target.value)} />
+            </div>
+            <p className="small muted">{a?.return_rate_note}</p>
+          </div>
+          <div className="grid cols-2">
+            <Breakdown title="Return reasons" data={a?.return_reasons} />
+            <Breakdown title="Returned units by SKU" data={a?.by_sku} />
+            <Breakdown title="Returned units by category" data={a?.by_category} />
+            <Breakdown title="Returned units by brand" data={a?.by_brand} />
+            <Breakdown title="Reported defects" data={a?.reported_defects} />
+            <Breakdown title="QA-confirmed defects" data={a?.qa_confirmed_defect_breakdown} />
+            <Breakdown title="QA status" data={a?.qa_status} />
+            <Breakdown title="Dispositions" data={a?.dispositions} />
+          </div>
+          <div className="card table-wrap">
+            <h2>Return counts over time</h2>
+            <table>
+              <thead><tr><th>Date</th><th>Returns</th></tr></thead>
+              <tbody>
+                {(a?.trend || []).map((row) => (
+                  <tr key={row.date}><td>{row.date}</td><td>{row.return_count}</td></tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        </>
+      ) : null}
+    </div>
+  );
+}
+
+function Breakdown({ title, data }: { title: string; data?: Record<string, number> }) {
+  const entries = Object.entries(data || {});
+  return (
+    <div className="card table-wrap">
+      <h2>{title}</h2>
+      {entries.length ? (
+        <table>
+          <tbody>
+            {entries.map(([key, value]) => (
+              <tr key={key}><td>{key}</td><td>{value}</td></tr>
+            ))}
+          </tbody>
+        </table>
+      ) : (
+        <p className="muted">No data for this filter.</p>
+      )}
     </div>
   );
 }

@@ -40,13 +40,21 @@ All `/v1/*` routes (except `/v1/public-config`) require `Authorization: Bearer <
 | `DELETE` | `/v1/privacy/vault/feedback/{feedback_id}` | Permanently delete all vault keys linked to a feedback item |
 | `POST` | `/v1/privacy/delete-subject` | Purge vault keys matching a token or feedback subject |
 
+## Module 13.3 — Voice Transcription (OpenAI Whisper)
+
+| Method | Path | Purpose |
+|---|---|---|
+| `GET` | `/v1/voice/health` | Groq Whisper provider/model and whether `GROQ_API_KEY` is loaded (never returns the key) |
+| `POST` | `/v1/voice/recordings` | Upload audio (`file`) with `consent_granted` and `permission_granted`; Whisper transcribes, then the text is redacted, ingested, and sentiment-analyzed |
+| `GET` | `/v1/voice/recordings` | List recordings with redacted transcripts only |
+
 ## Module 13.2 — Language Detection & Conditional Translation
 
 | Method | Path | Purpose |
 |---|---|---|
 | `POST` | `/v1/translation/translate` | Detect language via `langdetect`; strictly bypasses translation for English (`en` → `is_translated=false`, `translated_text=null`); translates non-English PII-redacted text to English |
 
-## Module 13.5 — Multi-Brand Catalog, Intelligent Resolution, Cohorts, Returns, QA Tasks & Isolated Competitors
+## Module 13.5 — Multi-Brand Catalog, Intelligent Resolution & Isolated Competitors
 
 *(Full request/response examples in [module-13-5-pipeline.md](module-13-5-pipeline.md).)*
 
@@ -56,13 +64,8 @@ All `/v1/*` routes (except `/v1/public-config`) require `Authorization: Bearer <
 | `GET` / `POST` / `PATCH` / `DELETE` | `/v1/catalog/skus`, `/v1/catalog/skus/{sku_id}` | List, register, update, reassign category, manage `brand`/`company_name` & `aliases`, or delete SKUs (auto-refreshes local alias matcher) |
 | `POST` | `/v1/catalog/links/{link_id}/map` | One-click map an unmapped `raw_product_mention` to an existing or newly created SKU (optionally saving the mention as an alias) |
 | `GET` | `/v1/catalog/rollup` | Offering Type → Category → Brand → SKU → Linked Feedbacks rollup with per-SKU aspect-bound sentiment (zero cross-pollution) and `unmapped_mentions` |
-| `GET` / `POST` | `/v1/feedback/returns/cohorts` | List or idempotently upsert eligible order cohorts (JSON body or CSV/JSON file saved locally) |
-| `POST` | `/v1/feedback/returns/import` | Log manual return or bulk upload owned returns with idempotent `(order_id, sku)` dedup & NLP defect inference |
-| `GET` | `/v1/feedback/returns` | List owned returns with `order_id`, `defect_source`, and redacted comments |
-| `GET` | `/v1/feedback/returns/summary` | Deterministic owned return rate overall, `by_sku`, `by_brand`, `by_category`, and `by_variant_defect` (`null` / `Unavailable` when `n=0`) |
-| `GET` / `POST` / `PATCH` | `/v1/feedback/qa-tasks`, `/v1/feedback/qa-tasks/{task_id}` | Create and track QA tasks with `severity`, verified `return_rate_pct`, linked return/feedback IDs & redacted quotes, and `resolved_at` |
 | `POST` | `/v1/feedback/competitors/import` | Import isolated competitor reviews tagged with `competitor_name` (`dataset_type='competitor'`, saved locally) |
-| `GET` | `/v1/returns/competitors/compare` | Aligned Owned vs. Competitor comparison (`competitor_name`, `category_id`/`category_name`, `channel`, `start_date`/`end_date`) with separate denominators (`n_owned` vs `n_competitor`), small-sample notes, and `competitor_return_rate=null` |
+| `GET` | `/v1/feedback/competitors/compare` | Aligned Owned vs. Competitor comparison (`competitor_name`, `category_id`/`category_name`, `channel`, `start_date`/`end_date`) with separate denominators (`n_owned` vs `n_competitor`) and small-sample notes |
 
 ## Module 14 — Hybrid Sentiment Analysis, Pipeline Trace & Insights
 

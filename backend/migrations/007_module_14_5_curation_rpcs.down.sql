@@ -1,0 +1,10 @@
+drop function if exists public.observation_rollback(uuid, uuid, uuid, uuid, uuid, text);
+drop function if exists public.observation_patch(uuid, uuid, uuid, uuid, text, text, integer);
+drop function if exists public.observation_exclude_snippet(uuid, uuid, uuid, uuid, uuid, text, boolean);
+drop function if exists public.observation_merge(uuid, uuid, uuid, uuid, uuid, text);
+drop function if exists public.observation_restore_snapshot(uuid, uuid, jsonb);
+drop function if exists public.observation_resolve_id(uuid, uuid, uuid);
+drop function if exists public.observation_snapshot(uuid);
+drop function if exists public.observation_refresh_count(uuid);
+drop function if exists public.observation_unique_count(uuid);
+alter table if exists public.observations drop column if exists unique_count;

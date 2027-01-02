@@ -203,8 +203,9 @@ class RebuildRequest(BaseModel):
 
 
 class RenameObservationRequest(BaseModel):
-    title: str = Field(min_length=1)
-    reason: str = Field(default="observation rename", min_length=1)
+    title: str | None = Field(default=None, min_length=1)
+    lookback_days: int | None = Field(default=None, ge=1, le=365)
+    reason: str = Field(default="observation update", min_length=1)
 
 
 class LinkObservationRequest(BaseModel):

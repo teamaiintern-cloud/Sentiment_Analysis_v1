@@ -9,8 +9,9 @@ from app.providers.base import ClassifierLLM, Transcriber, Translator
 from app.providers.gemini.classifier import GeminiClassifier
 from app.providers.gemini.transcriber import GeminiTranscriber
 from app.providers.gemini.translator import GeminiTranslator
+from app.providers.groq.transcriber import GroqTranscriber, groq_key_diagnostics
 from app.providers.openai.classifier import OpenAIClassifier
-from app.providers.openai.transcriber import OpenAITranscriber
+from app.providers.openai.transcriber import OpenAITranscriber, whisper_key_diagnostics
 from app.providers.openai.translator import OpenAITranslator
 
 
@@ -44,10 +45,41 @@ def get_classifier_llm() -> ClassifierLLM:
     raise RuntimeError(f"Unsupported LLM_PROVIDER: {name}")
 
 
+def transcription_provider_name() -> str:
+    return _provider_name("TRANSCRIPTION_PROVIDER", "groq")
+
+
 def get_transcriber() -> Transcriber:
-    name = _provider_name("TRANSCRIPTION_PROVIDER", "gemini")
+    name = transcription_provider_name()
+    if name == "groq":
+        return GroqTranscriber()
     if name == "gemini":
         return GeminiTranscriber()
     if name == "openai":
         return OpenAITranscriber()
     raise RuntimeError(f"Unsupported TRANSCRIPTION_PROVIDER: {name}")
+
+
+def transcription_diagnostics() -> dict:
+    name = transcription_provider_name()
+    if name == "groq":
+        return groq_key_diagnostics()
+    if name == "openai":
+        return whisper_key_diagnostics()
+    if name == "gemini":
+        settings = get_settings()
+        key_loaded = bool((settings.gemini_api_key or "").strip())
+        return {
+            "provider": "gemini",
+            "model": settings.gemini_model,
+            "key_loaded": key_loaded,
+            "key_length": len(settings.gemini_api_key or ""),
+            "key_source": "GEMINI_API_KEY (.env / os.environ)" if key_loaded else "unset",
+        }
+    return {
+        "provider": name,
+        "model": None,
+        "key_loaded": False,
+        "key_length": 0,
+        "key_source": "unsupported",
+    }

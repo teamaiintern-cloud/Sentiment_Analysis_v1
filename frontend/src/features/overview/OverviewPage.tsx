@@ -5,22 +5,19 @@ import { EmptyState, ErrorState, LoadingState } from "../../components/ui/States
 import { useApi } from "../../lib/api/hooks";
 import type { Completeness, FeedbackItem, HighlightRow, ObservationRow, SourceRow, ThemeMetric } from "../../lib/api/types";
 import { matchesItem, useFilters } from "../../lib/filters/FilterContext";
-import { formatCount, formatDate, formatRate } from "../../lib/format";
+import { formatCount, formatDate } from "../../lib/format";
 
 export function OverviewPage() {
   const { filters } = useFilters();
-  const items = useApi<{ items: FeedbackItem[] }>("/v1/feedback/items");
+  const items = useApi<{ items: FeedbackItem[] }>("/v1/feedback/items?dataset_type=owned");
   const completeness = useApi<Completeness>("/v1/sentiment/pipeline/completeness");
   const themes = useApi<{ themes: ThemeMetric[] }>("/v1/sentiment/themes");
   const observations = useApi<{ observations: ObservationRow[] }>("/v1/sentiment/observations");
   const highlights = useApi<{ highlights: HighlightRow[] }>("/v1/sentiment/highlights");
-  const returns = useApi<{ return_rate: number | null; return_rate_status: string; n: number; returned_orders: number }>(
-    "/v1/feedback/returns/summary",
-  );
   const sources = useApi<{ sources: SourceRow[] }>("/v1/feedback/sources");
 
-  const loading = [items, completeness, themes, observations, highlights, returns, sources].some((row) => row.loading);
-  const error = [items, completeness, themes, observations, highlights, returns, sources].find((row) => row.error)?.error;
+  const loading = [items, completeness, themes, observations, highlights, sources].some((row) => row.loading);
+  const error = [items, completeness, themes, observations, highlights, sources].find((row) => row.error)?.error;
   if (loading) return <div className="page"><LoadingState /></div>;
   if (error) return <div className="page"><ErrorState message={error} /></div>;
 
@@ -51,7 +48,7 @@ export function OverviewPage() {
       <div className="page-header">
         <div>
           <h1>Overview</h1>
-          <p className="muted">Live workspace totals across Modules 13 and 14.</p>
+          <p className="muted">Live workspace totals for feedback and sentiment.</p>
         </div>
       </div>
       <div className="grid cols-4">
@@ -71,9 +68,8 @@ export function OverviewPage() {
           <div className="small muted">{c ? `${c.llm_percentage}%` : "0%"}</div>
         </div>
         <div className="card">
-          <div className="muted">Return rate</div>
-          <div className="metric">{formatRate(returns.data?.return_rate, returns.data?.return_rate_status)}</div>
-          <div className="small muted">n={returns.data?.n ?? 0}</div>
+          <div className="muted">Owned reviews</div>
+          <div className="metric">{formatCount(owned.length)}</div>
         </div>
       </div>
       <FilterBar sources={sources.data?.sources || []} themes={themes.data?.themes || []} langs={langs} />

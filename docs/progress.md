@@ -20,8 +20,8 @@ Status values: **Done**, **Out of Scope**.
 | 13.4 Tuned PII Redaction | Done | Presidio + spaCy + regex tuned with zero false positives on Karachi/Lahore/Amazon/Apple/Checkout/Jacket; catches names, emails, phones (`+92`/`03xx`), cards, IBAN, CNIC, SSN, IP, street addresses, order/account IDs |
 | 13.4 PII Vault View, Reveal & Delete | Done | Full API + UI to list vault keys, reveal/decrypt original value, delete single key, or purge all keys for a feedback item |
 | 13.2 `langdetect` & Conditional Translation | Done | Deterministic `langdetect` (`seed=0`) + Roman Urdu/script handling; strict English (`en`) bypass (`is_translated=False`, `translated_text=None`); dual display for non-English |
-| 13.5 Multi-Brand Catalog, 4-Stage Resolution, Cohorts, Returns, QA & Isolated Competitors | Done | 3-axis classification (`dataset_type`, `offering_type`, `record_type`), M:N `feedback_product_links`, cached local `PhraseMatcher` over SKU aliases, unmapped mention one-click mapping, clause-level `aspect_labels.sku_id` binding, `product_order_cohorts`, idempotent `(order_id, sku)` returns, NLP defect inference, severity-tracked QA tasks, and aligned isolated competitor benchmarking. See [module-13-5-pipeline.md](module-13-5-pipeline.md). |
-| 13.3 Voice Transcription | Out of Scope | Left untouched per project scope |
+| 13.5 Multi-Brand Catalog, 4-Stage Resolution & Isolated Competitors | Done | 3-axis classification (`dataset_type`, `offering_type`, `record_type`), M:N `feedback_product_links`, cached local `PhraseMatcher` over SKU aliases, unmapped mention one-click mapping, clause-level `aspect_labels.sku_id` binding, and aligned isolated competitor benchmarking. Returns, order cohorts, and QA tasks were removed. See [module-13-5-pipeline.md](module-13-5-pipeline.md). |
+| 13.3 Voice Transcription | Done | Groq Whisper (`whisper-large-v3`) transcribes uploaded audio. Raw transcript stays in memory, then PII redaction, translation, ingest, and Module 14 sentiment run on the redacted text. Requires `GROQ_API_KEY`. |
 
 ## Module 14 — Hybrid Sentiment Intelligence
 

@@ -165,6 +165,7 @@ BUILTIN_PATTERNS: list[tuple[str, str, int]] = [
     ("ACCOUNT_ID", r"\bACC[-_][0-9][A-Z0-9_-]*\b", re.IGNORECASE),
     ("ORDER_ID", r"\b(?:INV|INVOICE)[-_][A-Z0-9]+(?:[-_][A-Z0-9]+)*\b", re.IGNORECASE),
     ("ORDER_ID", r"\b(?:ORD|ORDER)[-_]?\d{3,}[A-Z0-9_-]*\b", re.IGNORECASE),
+    ("ORDER_ID", r"\b(?:order|ord|invoice|ticket|confirmation)\s*(?:number|no\.?|num\.?|id|#)?\s*[:#-]?\s*\d{4,}\b", re.IGNORECASE),
     ("ORDER_ID", r"\b(?:TCK|TKT|TICKET)[-_]?\d{3,}\b", re.IGNORECASE),
     # Pakistan & international phone numbers
     ("PHONE", r"\+92[\s\-]?3\d{2}[\s\-]?\d{7}\b", 0),
@@ -308,6 +309,7 @@ def get_analyzer() -> AnalyzerEngine:
                 Pattern("invoice_id", r"\b(?:INV|INVOICE)[-_][A-Z0-9]+(?:[-_][A-Z0-9]+)*\b", 0.9),
                 Pattern("ticket_id", r"\b(?:TCK|TKT|TICKET)[-_]?\d{3,}\b", 0.9),
                 Pattern("order_id", r"\b(?:ORD|ORDER)[-_]?\d{3,}\b", 0.85),
+                Pattern("spoken_order_id", r"\b(?:order|ord|invoice|ticket|confirmation)\s*(?:number|no\.?|num\.?|id|#)?\s*[:#-]?\s*\d{4,}\b", 0.9),
             ],
         )
     )

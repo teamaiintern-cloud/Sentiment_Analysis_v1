@@ -5,7 +5,7 @@
 `POST /v1/feedback/imports` supports three clean input modes:
 
 1. **Direct Text Input:** Submit single feedback text with optional metadata (`source_name`, `product`, `channel`).
-2. **CSV File Import:** Upload `.csv`, parse and validate rows, quarantine malformed rows to `import_errors` with row-level, PII-safe reasons.
+2. **CSV File Import:** Upload `.csv`, parse and validate rows, quarantine malformed rows to `import_errors` with row-level, PII-safe reasons. Column names are matched flexibly (`ReviewText`, `review_text`, `Category`, `product_name`, and similar). If a file only has a category, that value is also used as the product name for the review.
 3. **JSON File Import:** Upload `.json` (array of objects or wrapped `{ items/records/reviews/data }`), parse and validate rows, quarantine malformed rows to `import_errors`.
 
 ### Hybrid Storage Rule (Supabase Free-Tier Optimized)
@@ -55,19 +55,28 @@ Implemented in `backend/app/features/translation/`:
 - **Strict English Bypass Rule:** When `detected_language == "en"`, the translation provider is **NEVER called**. The service returns `is_translated = False`, `translated_text = None`, and writes **no** redundant row to `feedback_translations`.
 - **Non-English Translation:** When `detected_language != "en"` (e.g., Urdu, Roman Urdu, Spanish, French, German, Arabic), the **PII-redacted text** is translated to English while preserving `[PLACEHOLDER_N]` tokens verbatim. Both `original_text` (PII-redacted) and `translated_text` are stored and returned for side-by-side / stacked UI display.
 
-## 13.5 Multi-Brand Catalog, Intelligent Resolution, Returns, QA Tasks & Isolated Competitors
+## 13.5 Multi-Brand Catalog, Intelligent Resolution & Isolated Competitors
 
 *(See the full technical deep-dive in [module-13-5-pipeline.md](module-13-5-pipeline.md).)*
 
-- **3-Axis Record Model:** Every feedback item carries independent `dataset_type` (`owned` | `competitor`), `offering_type` (`physical_product` | `service` | `mixed` | `general_brand`), `record_type` (`feedback` | `return`), and optional `competitor_name`.
+- **3-Axis Record Model:** Every feedback item carries independent `dataset_type` (`owned` | `competitor`), `offering_type` (`physical_product` | `service` | `mixed` | `general_brand`), `record_type` (defaults to `feedback`), and optional `competitor_name`.
 - **Multi-Brand Catalog & 4-Stage Intelligent Resolver (`features/catalog/resolver.py`):**
   - Seeded with Physical Product and Service categories (`product_categories.offering_type`) and multi-brand SKUs with searchable `aliases` (`product_catalog_skus`).
   - Stage 1 parses explicit single & multi-SKU fields (`product_sku` / `product_skus`).
   - Stage 2 matches catalog SKUs, product names, and aliases automatically in raw text using a cached zero-cost `spaCy PhraseMatcher` (plus captures unknown product mentions as unmapped `feedback_product_links` rows for one-click mapping via `POST /v1/catalog/links/{link_id}/map`).
   - Stage 3 enriches multi-product attribution & defect inference during escalated Gemini calls (zero extra API calls) and binds each aspect clause to its specific `aspect_labels.sku_id` so multi-product reviews never cross-pollute per-SKU sentiment.
   - Stage 4 deterministically classifies `offering_type`.
-- **Order Cohorts, Idempotent Returns & Deterministic Return Rate:** `POST /v1/feedback/returns/cohorts` and `POST /v1/feedback/returns/import` support single + CSV/JSON upload (raw files archived locally in `backend/storage/uploads/`), idempotent `(order_id, catalog_sku_id)` dedup, local NLP defect inference (`defect_source='inferred_nlp'`), and deterministic `100.0 * distinct_returned_orders / eligible_orders` per SKU, Brand, Category, and `(SKU, variant, size, defect_code)` — returning `null` / `"Unavailable"` (never `0%`) when `eligible_orders` is missing or `0`.
-- **QA Follow-Up Tasks (`qa_tasks`):** One-click QA tasks from SKU/defect rollups attach severity, verified `return_rate_pct`, linked return & feedback IDs, redacted quotes, and lifecycle timestamps (`resolved_at`).
-- **Isolated Competitor Benchmark (`dataset_type = 'competitor'`):** Hard isolation wall keeps rival reviews (`RivalWear`, `AudioMax`, etc.) strictly out of owned totals, rollups, and return rates. `GET /v1/returns/competitors/compare` supports aligned window, category, channel, and `competitor_name` filters with separate denominators (`n_owned` vs `n_competitor`), small-sample notes, and `competitor_return_rate: null`.
+- **Isolated Competitor Benchmark (`dataset_type = 'competitor'`):** Hard isolation wall keeps rival reviews (`RivalWear`, `AudioMax`, etc.) strictly out of owned totals and rollups. `GET /v1/feedback/competitors/compare` supports aligned window, category, channel, and `competitor_name` filters with separate denominators (`n_owned` vs `n_competitor`) and small-sample notes. Returns & QA (order cohorts, return imports, QA tasks) have been removed.
 
-*(Module 13.3 Voice Transcription is out of scope and untouched.)*
+## 13.3 Voice Transcription (OpenAI Whisper)
+
+`POST /v1/voice/recordings` accepts an audio file plus consent/permission flags.
+
+1. Save the audio on local disk under `backend/storage/uploads/`.
+2. Send the file to Groq Whisper (`whisper-large-v3`) using `GROQ_API_KEY`.
+3. Keep the raw transcript in memory only.
+4. Redact PII on each Whisper segment and on the full transcript.
+5. Translate non-English redacted text.
+6. Ingest the redacted transcript as owned feedback and run Module 14 sentiment analysis.
+
+If `GROQ_API_KEY` is missing, the API returns `503` with a clear missing-key message. Whisper's own ~30 second audio windows are separate from the later text clause chunks used by sentiment analysis.

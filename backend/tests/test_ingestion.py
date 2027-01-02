@@ -284,3 +284,75 @@ def test_csv_bom_cp1252_numeric_ids_and_json_bom_ndjson_work_cleanly(client):
     ext_ids = {item["external_id"] for item in body["items"]}
     assert "101" in ext_ids and "103" in ext_ids
     assert "101.0" not in ext_ids
+
+
+def test_ecommerce_csv_reviewtext_and_category_map_into_analysis(client):
+    from app.features.ingestion.service import map_row, parse_csv_bytes
+
+    csv_path = Path(__file__).resolve().parents[2] / "data" / "E-commerce.csv"
+    raw = csv_path.read_bytes()
+    rows = parse_csv_bytes(raw)
+    assert len(rows) == 31
+    mapped = map_row(rows[0], None)
+    assert mapped["text"]
+    assert "camera" in mapped["text"].lower()
+    assert mapped["category_name"] == "Electronics"
+    assert mapped["product_name"] == "Electronics"
+    assert "ReviewText" not in (mapped.get("extra") or {})
+
+    response = client.post(
+        "/v1/feedback/imports",
+        files={"file": ("E-commerce.csv", io.BytesIO(raw), "text/csv")},
+    )
+    assert response.status_code == 200, response.text
+    body = response.json()
+    assert body["accepted"] == 31
+    assert body["rejected"] == 0
+    first = body["items"][0]
+    assert first["redacted_original"]
+    assert "camera" in first["redacted_original"].lower()
+    assert first["product_name"] == "Electronics"
+    assert first["category_name"] == "Electronics"
+    assert first["analysis_status"] == "COMPLETED"
+    listed = client.get("/v1/feedback/items")
+    assert listed.status_code == 200, listed.text
+    match = next(item for item in listed.json()["items"] if item["id"] == first["id"])
+    assert match["product_name"] == "Electronics"
+    assert match["category_name"] == "Electronics"
+
+
+def test_flexible_review_headers_and_semicolon_csv(client):
+    from app.features.ingestion.service import map_row, parse_csv_bytes, parse_json_payload
+
+    spaced = parse_csv_bytes(b"Review Text,Product Category\nGreat sound quality and fast delivery.,Electronics\n")
+    mapped = map_row(spaced[0], None)
+    assert mapped["text"] == "Great sound quality and fast delivery."
+    assert mapped["product_name"] == "Electronics"
+    assert mapped["category_name"] == "Electronics"
+
+    semicolon = parse_csv_bytes(b"Category;ReviewText\nBooks;Loved the pacing and the ending.\n")
+    mapped_semi = map_row(semicolon[0], None)
+    assert mapped_semi["text"] == "Loved the pacing and the ending."
+    assert mapped_semi["product_name"] == "Books"
+
+    parsed_json = parse_json_payload({"ReviewText": "Battery died after two days.", "Category": "Electronics"})
+    mapped_json = map_row(parsed_json[0], None)
+    assert mapped_json["text"] == "Battery died after two days."
+    assert mapped_json["product_name"] == "Electronics"
+
+    response = client.post(
+        "/v1/feedback/imports",
+        files={
+            "file": (
+                "headers.csv",
+                io.BytesIO(b"ReviewText,Category\nThe zipper broke on day one.,Apparel\n"),
+                "text/csv",
+            )
+        },
+    )
+    assert response.status_code == 200, response.text
+    item = response.json()["items"][0]
+    assert "zipper" in item["redacted_original"].lower()
+    assert item["product_name"] == "Apparel"
+    assert item["category_name"] == "Apparel"
+    assert item["analysis_status"] == "COMPLETED"

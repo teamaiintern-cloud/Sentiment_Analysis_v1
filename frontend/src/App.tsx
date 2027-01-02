@@ -8,13 +8,14 @@ import { ThemesPage } from "./features/insights/ThemesPage";
 import { ImportPage } from "./features/sources/ImportPage";
 import { SourcesPage } from "./features/sources/SourcesPage";
 import { ProductsPage } from "./features/products/ProductsPage";
-import { ReturnsPage } from "./features/returns/ReturnsPage";
 import { CompetitorsPage } from "./features/competitors/CompetitorsPage";
+import { ReturnsPage } from "./features/returns/ReturnsPage";
 import { PipelinePage } from "./features/pipeline/PipelinePage";
 import { CurationPage } from "./features/curation/CurationPage";
 import { TaxonomyPage } from "./features/settings/TaxonomyPage";
 import { PrivacyPage } from "./features/settings/PrivacyPage";
 import { SettingsPage } from "./features/settings/SettingsPage";
+import { VoicePage } from "./features/voice/VoicePage";
 import { AppShell } from "./layouts/AppShell";
 import { AuthProvider, useAuth } from "./lib/auth/AuthContext";
 import { FilterProvider } from "./lib/filters/FilterContext";
@@ -31,6 +32,7 @@ function GuardedApp() {
           <Route path="/" element={<Navigate to="/feedback" replace />} />
           <Route path="/overview" element={<OverviewPage />} />
           <Route path="/import" element={<ImportPage />} />
+          <Route path="/voice" element={<VoicePage />} />
           <Route path="/feedback" element={<FeedbackPage />} />
           <Route path="/pipeline" element={<PipelinePage />} />
           <Route path="/privacy" element={<PrivacyPage />} />

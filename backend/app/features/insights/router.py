@@ -187,6 +187,16 @@ def curation_list(
     }
 
 
+@curation_router.get("/merge-hints")
+def curation_merge_hints(
+    observation_id: UUID,
+    db: Session = Depends(get_db),
+    session: SessionContext = Depends(get_session),
+):
+    obs = resolve_observation(db, session.workspace_id, session.project_id, observation_id)
+    return {"observation_id": str(obs.obs_id), "hints": merge_hints(db, obs)}
+
+
 @curation_router.post("/merge")
 def curation_merge(
     body: MergeObservationsRequest,
@@ -220,6 +230,16 @@ def curation_get(
     return payload
 
 
+@curation_router.get("/{obs_id}/merge-hints")
+def curation_observation_merge_hints(
+    obs_id: UUID,
+    db: Session = Depends(get_db),
+    session: SessionContext = Depends(get_session),
+):
+    obs = resolve_observation(db, session.workspace_id, session.project_id, obs_id)
+    return {"observation_id": str(obs.obs_id), "hints": merge_hints(db, obs)}
+
+
 @curation_router.patch("/{obs_id}")
 def curation_rename(
     obs_id: UUID,
@@ -227,8 +247,17 @@ def curation_rename(
     db: Session = Depends(get_db),
     session: SessionContext = Depends(get_session),
 ):
+    if body.title is None and body.lookback_days is None:
+        raise HTTPException(status_code=400, detail="PATCH requires a title or lookback_days")
     obs = resolve_observation(db, session.workspace_id, session.project_id, obs_id)
-    payload = rename_observation(db, obs, body.title, session.user_id, body.reason)
+    payload = rename_observation(
+        db,
+        obs,
+        body.title,
+        session.user_id,
+        body.reason,
+        lookback_days=body.lookback_days,
+    )
     db.commit()
     return payload
 
@@ -254,7 +283,20 @@ def curation_exclude(
     session: SessionContext = Depends(get_session),
 ):
     obs = resolve_observation(db, session.workspace_id, session.project_id, obs_id)
-    payload = exclude_snippet(db, obs, body.feedback_id, session.user_id, body.reason)
+    payload = exclude_snippet(db, obs, body.feedback_id, session.user_id, body.reason, excluded=True)
+    db.commit()
+    return payload
+
+
+@curation_router.post("/{obs_id}/restore-snippet")
+def curation_restore(
+    obs_id: UUID,
+    body: ExcludeSnippetRequest,
+    db: Session = Depends(get_db),
+    session: SessionContext = Depends(get_session),
+):
+    obs = resolve_observation(db, session.workspace_id, session.project_id, obs_id)
+    payload = exclude_snippet(db, obs, body.feedback_id, session.user_id, body.reason, excluded=False)
     db.commit()
     return payload
 

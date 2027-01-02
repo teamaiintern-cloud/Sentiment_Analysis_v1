@@ -18,7 +18,7 @@ from app.features.ingestion.service import (
     revoke_or_delete_source,
 )
 from app.features.ingestion.storage import LocalFileMeta, delete_local_file, save_upload_file
-from app.features.returns.catalog import build_sku_lookup, normalize_sku
+from app.features.catalog.service import build_sku_lookup, normalize_sku
 from app.features.sentiment.overrides import apply_aspect_override, apply_signal_override, latest_override
 from app.features.sentiment.pipeline import analyze_items, get_job_map
 from app.features.sentiment.taxonomy import get_active_taxonomy
@@ -370,20 +370,22 @@ def get_source(
 
 @router.get("/items")
 def list_items(
+    dataset_type: str | None = None,
     db: Session = Depends(get_db),
     session: SessionContext = Depends(get_session),
 ):
-    rows = list(
-        db.scalars(
-            select(FeedbackItem)
-            .where(
-                FeedbackItem.workspace_id == session.workspace_id,
-                FeedbackItem.project_id == session.project_id,
-                FeedbackItem.status == "accepted",
-            )
-            .order_by(FeedbackItem.created_at.desc())
+    stmt = (
+        select(FeedbackItem)
+        .where(
+            FeedbackItem.workspace_id == session.workspace_id,
+            FeedbackItem.project_id == session.project_id,
+            FeedbackItem.status == "accepted",
         )
+        .order_by(FeedbackItem.created_at.desc())
     )
+    if dataset_type in {"owned", "competitor"}:
+        stmt = stmt.where(FeedbackItem.dataset_type == dataset_type)
+    rows = list(db.scalars(stmt))
     translations = {
         row.feedback_id: row
         for row in db.scalars(
@@ -474,18 +476,29 @@ def list_items(
                 overall = "neutral"
 
         item_links = links_by_item.get(item.id, [])
-        first_mapped = next((l for l in item_links if l.get("sku_id")), None)
-        raw_sku = normalize_sku(item.product_sku or (item.metadata_json or {}).get("product_sku"))
-        cat_info = (sku_by_id.get(item.catalog_sku_id) if item.catalog_sku_id else None) or (
-            sku_by_code.get(raw_sku) if raw_sku else None
-        )
-        resolved_sku = (first_mapped["sku_code"] if first_mapped else None) or (cat_info["product_sku"] if cat_info else None) or raw_sku
-        resolved_product_name = (first_mapped["product_name"] if first_mapped else None) or (cat_info["product_name"] if cat_info else None) or (item.metadata_json or {}).get("product_name")
-        resolved_brand = (first_mapped["brand"] if first_mapped else None) or (cat_info["brand"] if cat_info else None) or (item.metadata_json or {}).get("brand")
-        resolved_category_id = (first_mapped["category_id"] if first_mapped else None) or (cat_info["category_id"] if cat_info else None)
-        resolved_category_name = (first_mapped["category_name"] if first_mapped else None) or (cat_info["category_name"] if cat_info else None) or (
-            (item.metadata_json or {}).get("category_name") if resolved_sku else None
-        )
+        if item.dataset_type == "competitor":
+            first_mapped = None
+            cat_info = None
+            resolved_sku = None
+            resolved_product_name = (item.metadata_json or {}).get("competitor_product_name") or (item.metadata_json or {}).get("product_name")
+            resolved_brand = item.competitor_name
+            resolved_category_id = None
+            resolved_category_name = (item.metadata_json or {}).get("category_name")
+        else:
+            first_mapped = next((l for l in item_links if l.get("sku_id")), None)
+            raw_sku = normalize_sku(item.product_sku or (item.metadata_json or {}).get("product_sku"))
+            cat_info = (sku_by_id.get(item.catalog_sku_id) if item.catalog_sku_id else None) or (
+                sku_by_code.get(raw_sku) if raw_sku else None
+            )
+            resolved_sku = (first_mapped["sku_code"] if first_mapped else None) or (cat_info["product_sku"] if cat_info else None) or raw_sku
+            resolved_product_name = (first_mapped["product_name"] if first_mapped else None) or (cat_info["product_name"] if cat_info else None) or (item.metadata_json or {}).get("product_name")
+            resolved_brand = (first_mapped["brand"] if first_mapped else None) or (cat_info["brand"] if cat_info else None) or (item.metadata_json or {}).get("brand")
+            resolved_category_id = (first_mapped["category_id"] if first_mapped else None) or (cat_info["category_id"] if cat_info else None)
+            resolved_category_name = (
+                (first_mapped["category_name"] if first_mapped else None)
+                or (cat_info["category_name"] if cat_info else None)
+                or (item.metadata_json or {}).get("category_name")
+            )
 
         items_payload.append(
             {

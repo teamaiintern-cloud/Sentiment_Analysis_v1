@@ -1,10 +1,8 @@
 import { useState, type FormEvent } from "react";
-import { StatusChip } from "../../components/ui/Chips";
+import { SentimentChip, StatusChip } from "../../components/ui/Chips";
 import { EmptyState, ErrorState, LoadingState } from "../../components/ui/States";
 import { api, ApiError } from "../../lib/api/client";
 import { useApi } from "../../lib/api/hooks";
-import type { SessionInfo } from "../../lib/api/types";
-import { can } from "../../lib/rbac/permissions";
 
 type Recording = {
   id: string;
@@ -12,10 +10,22 @@ type Recording = {
   transcript_status: string;
   redacted_transcript: string | null;
   english_text: string | null;
+  overall_sentiment?: string | null;
+  analysis_status?: string | null;
+  feedback_id?: string | null;
+  provider?: string | null;
+  model?: string | null;
   segments: { seg_idx: number; status: string; redacted_text: string | null; english_text: string | null }[];
 };
 
-export function VoicePage({ session }: { session: SessionInfo }) {
+function translatedEnglish(original: string | null, english: string | null) {
+  const source = (original || "").trim();
+  const translated = (english || "").trim();
+  if (!translated || translated === source) return null;
+  return translated;
+}
+
+export function VoicePage() {
   const recordings = useApi<{ recordings: Recording[] }>("/v1/voice/recordings");
   const [error, setError] = useState("");
   const [busy, setBusy] = useState(false);
@@ -27,15 +37,13 @@ export function VoicePage({ session }: { session: SessionInfo }) {
     if (!file) return;
     const body = new FormData();
     body.append("file", file);
-    body.append("consent_granted", (form.elements.namedItem("consent") as HTMLInputElement).checked ? "true" : "false");
-    body.append("permission_granted", (form.elements.namedItem("permission") as HTMLInputElement).checked ? "true" : "false");
     setBusy(true);
     setError("");
     try {
-      await api("/v1/voice/recordings", { method: "POST", body });
+      await api<Recording>("/v1/voice/recordings", { method: "POST", body });
       recordings.reload();
     } catch (err) {
-      setError(err instanceof ApiError && err.status === 403 ? "Your role cannot upload voice." : (err as Error).message);
+      setError(err instanceof ApiError ? err.message : (err as Error).message);
     } finally {
       setBusy(false);
     }
@@ -50,42 +58,38 @@ export function VoicePage({ session }: { session: SessionInfo }) {
       <div className="page-header">
         <div>
           <h1>Voice</h1>
-          <p className="muted">Uploads require consent and permission. Transcripts are shown redacted.</p>
         </div>
       </div>
-      {can(session, "can_edit") ? (
-        <form className="card" onSubmit={upload}>
-          <div className="field">
-            <label htmlFor="audio">Audio file</label>
-            <input id="audio" name="file" type="file" accept="audio/*" required />
-          </div>
-          <label><input name="consent" type="checkbox" /> Consent granted</label>
-          <label><input name="permission" type="checkbox" /> Permission granted</label>
-          <div style={{ marginTop: 10 }}>
-            <button className="btn" type="submit" disabled={busy}>Upload recording</button>
-          </div>
-        </form>
-      ) : (
-        <p className="muted">View-only role. Voice upload is hidden.</p>
-      )}
-      {error ? <ErrorState message={error} /> : null}
-      {rows.map((row) => (
-        <div className="card" key={row.id}>
-          <h2>Recording</h2>
-          <StatusChip value={row.transcript_status} />
-          {row.transcript_status === "FAILED" ? <p className="error-text">FAILED</p> : null}
-          {row.redacted_transcript ? <div className="quote">{row.redacted_transcript}</div> : <p className="muted">No redacted transcript yet.</p>}
-          {row.english_text ? <div className="quote">{row.english_text}</div> : null}
-          {(row.segments || []).map((segment) => (
-            <div key={segment.seg_idx}>
-              <StatusChip value={segment.status} />
-              {segment.status === "FAILED" ? <p className="error-text">FAILED</p> : null}
-              {segment.redacted_text ? <div className="quote">{segment.redacted_text}</div> : null}
-              {segment.english_text ? <div className="quote">{segment.english_text}</div> : null}
-            </div>
-          ))}
+      <form className="card" onSubmit={upload}>
+        <div className="field">
+          <label htmlFor="audio">Audio file</label>
+          <input id="audio" name="file" type="file" accept="audio/*,.wav,.mp3,.m4a,.ogg,.webm" required />
         </div>
-      ))}
+        <div style={{ marginTop: 10 }}>
+          <button className="btn" type="submit" disabled={busy}>{busy ? "Transcribing…" : "Upload recording"}</button>
+        </div>
+      </form>
+      {error ? <ErrorState message={error} /> : null}
+      {rows.map((row) => {
+        const english = translatedEnglish(row.redacted_transcript, row.english_text);
+        const failedSegments = (row.segments || []).filter((segment) => segment.status === "FAILED");
+        return (
+          <div className="card" key={row.id}>
+            <h2>Recording</h2>
+            <StatusChip value={row.transcript_status} />
+            {row.overall_sentiment ? <SentimentChip value={row.overall_sentiment} /> : null}
+            {row.transcript_status === "FAILED" ? <p className="error-text">FAILED</p> : null}
+            {row.redacted_transcript ? <div className="quote">{row.redacted_transcript}</div> : <p className="muted">No redacted transcript yet.</p>}
+            {english ? <div className="quote quote-translated">{english}</div> : null}
+            {failedSegments.map((segment) => (
+              <div key={segment.seg_idx}>
+                <StatusChip value={segment.status} />
+                <p className="error-text">FAILED</p>
+              </div>
+            ))}
+          </div>
+        );
+      })}
       {!rows.length ? <EmptyState title="No recordings yet" next="Upload a permitted audio file to create a transcript." /> : null}
     </div>
   );

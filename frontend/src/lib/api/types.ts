@@ -168,11 +168,8 @@ export type ThemeCohortKpis = {
   association_only: boolean;
   owned_feedback_volume: number;
   theme_unique_count: number | null;
-  owned_return_linked_count: number;
-  eligible_orders: number | null;
   positive_share: number | null;
   negative_share: number | null;
-  return_association_rate: number | null;
   dataset_type: string;
 };
 
@@ -311,11 +308,6 @@ export type RollupSku = {
   sentiment_split: { positive: number; negative: number; neutral: number; mixed: number };
   top_aspects: { theme_id: string; count: number }[];
   defect_tags: { defect_code: string; count: number }[];
-  returned_orders: number;
-  eligible_orders: number | null;
-  return_rate: number | null;
-  return_rate_pct?: number | null;
-  return_rate_status: string;
   feedbacks: {
     id: string;
     external_id: string;
@@ -349,11 +341,6 @@ export type RollupCategory = {
   sentiment_split: { positive: number; negative: number; neutral: number; mixed: number };
   top_aspects: { theme_id: string; count: number }[];
   defect_tags: { defect_code: string; count: number }[];
-  returned_orders: number;
-  eligible_orders: number | null;
-  return_rate: number | null;
-  return_rate_pct?: number | null;
-  return_rate_status: string;
   brands?: RollupBrand[];
   skus: RollupSku[];
 };
@@ -366,41 +353,6 @@ export type UnmappedMention = {
   confidence: number;
   redacted_original: string;
   overall_sentiment: string;
-};
-
-export type ProductOrderCohort = {
-  id: string;
-  sku_id: string | null;
-  sku: string | null;
-  product_name?: string | null;
-  category_name?: string | null;
-  cohort_start: string | null;
-  cohort_end: string | null;
-  channel: string;
-  eligible_orders: number | null;
-};
-
-export type QaTask = {
-  id: string;
-  sku: string;
-  sku_id?: string | null;
-  product_name?: string | null;
-  brand?: string | null;
-  category_name?: string | null;
-  defect_code: string | null;
-  title: string;
-  description: string | null;
-  severity: "low" | "medium" | "high" | "critical";
-  status: "open" | "in_progress" | "resolved";
-  return_rate_pct?: number | null;
-  evidence_feedback_ids: string[];
-  linked_feedback_ids?: string[];
-  linked_return_ids?: string[];
-  evidence_quotes: { feedback_id: string; quote: string }[];
-  created_by?: string | null;
-  created_at?: string | null;
-  updated_at?: string | null;
-  resolved_at?: string | null;
 };
 
 export type LlmHealth = {

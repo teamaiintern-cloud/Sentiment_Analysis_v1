@@ -10,8 +10,8 @@ This folder is the documentation hub for the Customer Feedback & Sentiment Intel
 
 ## Modules
 
-- [module-13.md](module-13.md) — 13.1 ingestion & local file storage, deduplication, 13.4 tuned PII redaction & Vault view/delete, 13.2 `langdetect` English-bypass translation, 13.5 overview
-- [module-13-5-pipeline.md](module-13-5-pipeline.md) — **Module 13.5 Deep-Dive**: 3-axis classification, 4-stage multi-brand product/offering resolution, clause-level aspect-to-SKU binding, deterministic return rates, QA tasks, and isolated competitor benchmarking
+- [module-13.md](module-13.md) — 13.1 ingestion & local file storage, deduplication, 13.3 OpenAI Whisper voice transcription, 13.4 tuned PII redaction & Vault view/delete, 13.2 `langdetect` English-bypass translation, 13.5 overview
+- [module-13-5-pipeline.md](module-13-5-pipeline.md) — **Module 13.5 Deep-Dive**: 3-axis classification, 4-stage multi-brand product/offering resolution, clause-level aspect-to-SKU binding, and isolated competitor benchmarking
 - [module-14.md](module-14.md) — 14.1–14.3 hybrid Local-NLP vs LLM pipeline (`COMPLETED` guarantee & execution trace), 14.4 themes/observations/highlights, 14.5 curation
 
 ## Reference

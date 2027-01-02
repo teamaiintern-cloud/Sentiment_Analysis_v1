@@ -1,1410 +1,1046 @@
-"""Module 13.5 own returns, order cohorts, deterministic return-rate math, QA tasks, and isolated competitor benchmark."""
+"""Import returns, map SKUs, run QA inspections, and compute return counts."""
 
 from __future__ import annotations
 
-from datetime import date, datetime, timezone
+import csv
+import io
+import json
+import logging
+from datetime import datetime, timezone
 from typing import Any
 from uuid import UUID, uuid4
 
-from sqlalchemy import func, select
-from sqlalchemy.dialects.postgresql import insert as pg_insert
+from sqlalchemy import or_, select
 from sqlalchemy.orm import Session
 
-from app.features.catalog.resolver import infer_defect_code, invalidate_catalog_matcher
-from app.features.ingestion.service import (
-    get_or_create_source,
-    ingest_canonical_records,
-    write_import_error,
-)
-from app.features.ingestion.storage import LocalFileMeta
-from app.features.pii_redaction.engine import load_tenant_rules, redact_text
-from app.features.returns.catalog import (
-    build_sku_lookup,
-    get_or_create_category,
-    infer_category_name,
-    normalize_aliases,
-    normalize_sku,
-    resolve_or_register_sku,
-)
-from app.features.sentiment.pipeline import analyze_item, analyze_items, refresh_insights
-from app.features.sentiment.taxonomy import get_active_taxonomy
+from app.features.catalog.service import normalize_sku
+from app.features.ingestion.service import normalize_field_key
+from app.features.returns.reasons import CODE_TO_CATEGORY, classify_return_reason
 from app.models import (
-    AspectLabel,
-    CompetitorDataset,
-    EligibleOrderCohort,
     FeedbackItem,
-    FeedbackProductLink,
     ProductCatalogSku,
-    ProductOrderCohort,
     ProductReturn,
-    QaTask,
+    ProductReturnItem,
+    QaInspection,
+    QaInspectionEvent,
+    ReturnImportError,
 )
 
+logger = logging.getLogger(__name__)
 
-def _parse_dt(value: Any) -> datetime | None:
+RETURN_ALIASES = {
+    "external_return_id": ["external_return_id", "return_id", "rma", "rma_id", "return_number"],
+    "external_item_id": ["external_item_id", "return_item_id", "line_id", "item_id"],
+    "order_id": ["order_id", "order_number", "order"],
+    "return_date": ["return_date", "returned_at", "date", "created_at"],
+    "return_status": ["return_status", "status"],
+    "sku": ["sku", "sku_code", "product_sku", "item_sku"],
+    "quantity": ["quantity", "qty", "units"],
+    "variant": ["variant", "color", "colour"],
+    "size": ["size"],
+    "customer_reason": ["customer_reason", "reason", "return_reason", "comment", "notes"],
+    "return_reason_code": ["return_reason_code", "reason_code"],
+    "feedback_id": ["feedback_id"],
+    "source": ["source"],
+}
+
+QA_RESULTS = {"defect_confirmed", "no_defect_found", "unable_to_verify", "needs_further_inspection"}
+QA_DISPOSITIONS = {"repair", "replacement", "refund", "restock", "scrap", "return_to_customer", "other"}
+QA_STATUSES = {"pending", "in_progress", "completed"}
+RETURN_STATUSES = {"received", "inspecting", "closed", "cancelled"}
+
+
+def _pick(row: dict[str, Any], field: str, column_map: dict[str, str] | None = None) -> Any:
+    lookup = {normalize_field_key(k): v for k, v in row.items()}
+    if column_map and field in column_map and column_map[field]:
+        wanted = column_map[field]
+        if wanted in row and row[wanted] not in (None, ""):
+            return row[wanted]
+        value = lookup.get(normalize_field_key(wanted))
+        if value not in (None, ""):
+            return value
+    for alias in RETURN_ALIASES[field]:
+        value = lookup.get(normalize_field_key(alias))
+        if value not in (None, ""):
+            return value
+    return None
+
+
+def parse_return_datetime(value: Any) -> datetime | None:
     if value in (None, ""):
         return None
     if isinstance(value, datetime):
-        return value
-    text = str(value).replace("Z", "+00:00")
+        return value if value.tzinfo else value.replace(tzinfo=timezone.utc)
+    text = str(value).strip()
+    if len(text) == 10:
+        text = text + "T00:00:00+00:00"
     try:
-        return datetime.fromisoformat(text)
-    except ValueError:
-        return None
+        parsed = datetime.fromisoformat(text.replace("Z", "+00:00"))
+    except ValueError as exc:
+        raise ValueError(f"Invalid date: {value}") from exc
+    return parsed if parsed.tzinfo else parsed.replace(tzinfo=timezone.utc)
 
 
-def _parse_date(value: Any) -> date | None:
+def parse_quantity(value: Any) -> int:
     if value in (None, ""):
-        return None
-    if isinstance(value, date) and not isinstance(value, datetime):
-        return value
-    dt = _parse_dt(value)
-    if dt is not None:
-        return dt.date()
+        return 1
     try:
-        return date.fromisoformat(str(value)[:10])
-    except ValueError:
-        return None
+        qty = int(str(value).strip())
+    except (TypeError, ValueError) as exc:
+        raise ValueError(f"Invalid quantity: {value}") from exc
+    if qty <= 0:
+        raise ValueError("Quantity must be greater than 0")
+    return qty
 
 
-def _norm(value: Any) -> str | None:
-    if value in (None, ""):
-        return None
-    return str(value).strip()
+def flatten_return_payload(payload: Any) -> list[dict[str, Any]]:
+    if isinstance(payload, list):
+        rows: list[dict[str, Any]] = []
+        for entry in payload:
+            rows.extend(flatten_return_payload(entry))
+        return rows
+    if not isinstance(payload, dict):
+        raise ValueError("Each return record must be an object")
+    nested = payload.get("returns") or payload.get("items") or payload.get("records")
+    if isinstance(nested, list) and ("external_return_id" in payload or "return_id" in payload or payload.get("items")):
+        header = {k: v for k, v in payload.items() if k not in {"items", "returns", "records"}}
+        if payload.get("items") and isinstance(payload.get("items"), list):
+            out = []
+            for item in payload["items"]:
+                if not isinstance(item, dict):
+                    raise ValueError("Return items must be objects")
+                merged = dict(header)
+                merged.update(item)
+                out.append(merged)
+            return out
+    if isinstance(nested, list) and not any(k in payload for k in ("sku", "product_sku", "sku_code")):
+        return flatten_return_payload(nested)
+    return [payload]
 
 
-def upsert_catalog_rows(db: Session, workspace_id: UUID, project_id: UUID, rows: list[dict]) -> int:
-    saved = 0
-    for row in rows:
-        sku = normalize_sku(row.get("sku"))
-        if not sku:
-            continue
-        variant = _norm(row.get("variant"))
-        size = _norm(row.get("size"))
-        product_name = _norm(row.get("product_name") or row.get("name"))
-        brand = _norm(row.get("brand") or row.get("company_name"))
-        category_name = _norm(row.get("category_name") or row.get("category"))
-        aliases = normalize_aliases(row.get("aliases")) if row.get("aliases") is not None else []
-        codes = row.get("defect_codes") or row.get("defect_code") or []
-        if isinstance(codes, str):
-            codes = [part.strip() for part in codes.split("|") if part.strip()]
-        existing = db.scalar(
-            select(ProductCatalogSku).where(
-                ProductCatalogSku.project_id == project_id,
-                func.upper(ProductCatalogSku.sku) == sku,
-                func.coalesce(ProductCatalogSku.variant, "") == (variant or ""),
-                func.coalesce(ProductCatalogSku.size, "") == (size or ""),
-            )
-        )
-        chosen_cat = get_or_create_category(
-            db,
-            workspace_id,
-            project_id,
-            category_name=category_name or infer_category_name(sku, product_name),
-        )
-        if existing:
-            existing.defect_codes = list(codes)
-            existing.active = True
-            if product_name:
-                existing.product_name = product_name
-            if brand:
-                existing.brand = brand
-                existing.company_name = brand
-            if aliases:
-                existing.aliases = normalize_aliases(list(existing.aliases or []) + aliases)
-            if category_name or not existing.category_id:
-                existing.category_id = chosen_cat.id
-                existing.category_name = chosen_cat.name
-        else:
-            db.add(
-                ProductCatalogSku(
-                    workspace_id=workspace_id,
-                    project_id=project_id,
-                    sku=sku,
-                    product_name=product_name,
-                    category_id=chosen_cat.id,
-                    category_name=chosen_cat.name,
-                    brand=brand,
-                    company_name=brand,
-                    aliases=aliases,
-                    variant=variant,
-                    size=size,
-                    defect_codes=list(codes),
-                    active=True,
-                )
-            )
-        saved += 1
-    db.flush()
-    if saved:
-        invalidate_catalog_matcher(workspace_id, project_id)
-    return saved
+def parse_return_file(filename: str | None, payload: bytes) -> list[dict[str, Any]]:
+    name = (filename or "").lower()
+    if name.endswith(".json"):
+        parsed = json.loads(payload.decode("utf-8-sig"))
+        return flatten_return_payload(parsed)
+    if name.endswith(".csv") or not name:
+        text = payload.decode("utf-8-sig")
+        sample = text[:2048]
+        dialect = csv.Sniffer().sniff(sample, delimiters=",;\t") if sample.strip() else csv.excel
+        reader = csv.DictReader(io.StringIO(text), dialect=dialect)
+        rows = [dict(row) for row in reader]
+        if not rows:
+            raise ValueError("CSV file has no data rows")
+        return rows
+    raise ValueError("Only CSV and JSON return files are supported")
 
 
-def _match_catalog(db: Session, project_id: UUID, sku: str, variant: str | None, size: str | None) -> ProductCatalogSku | None:
-    norm_sku = normalize_sku(sku)
-    if not norm_sku:
-        return None
+def _sku_lookup(db: Session, workspace_id: UUID, project_id: UUID) -> dict[str, ProductCatalogSku]:
     rows = list(
         db.scalars(
             select(ProductCatalogSku).where(
+                ProductCatalogSku.workspace_id == workspace_id,
                 ProductCatalogSku.project_id == project_id,
-                func.upper(ProductCatalogSku.sku) == norm_sku,
                 ProductCatalogSku.active.is_(True),
             )
         )
     )
+    out: dict[str, ProductCatalogSku] = {}
     for row in rows:
-        if (row.variant or None) == variant and (row.size or None) == size:
-            return row
-    for row in rows:
-        if variant and (row.variant or None) not in (None, variant):
-            continue
-        if size and (row.size or None) not in (None, size):
-            continue
-        return row
-    return None
-
-
-def _match_legacy_cohort(
-    db: Session,
-    project_id: UUID,
-    sku: str | None,
-    variant: str | None,
-    size: str | None,
-    returned_at: datetime | None,
-) -> EligibleOrderCohort | None:
-    norm_sku = normalize_sku(sku)
-    if not norm_sku:
-        return None
-    rows = list(
-        db.scalars(
-            select(EligibleOrderCohort).where(
-                EligibleOrderCohort.project_id == project_id,
-                func.upper(EligibleOrderCohort.sku) == norm_sku,
-            )
-        )
-    )
-    for row in rows:
-        if variant and row.variant not in (None, variant):
-            continue
-        if size and row.size not in (None, size):
-            continue
-        if returned_at and row.window_start and returned_at < row.window_start:
-            continue
-        if returned_at and row.window_end and returned_at > row.window_end:
-            continue
-        return row
-    return rows[0] if rows else None
-
-
-def _match_order_cohort(
-    db: Session,
-    project_id: UUID,
-    sku_id: UUID | None,
-    returned_at: datetime | None,
-) -> ProductOrderCohort | None:
-    if sku_id is None:
-        return None
-    rows = list(
-        db.scalars(
-            select(ProductOrderCohort)
-            .where(
-                ProductOrderCohort.project_id == project_id,
-                ProductOrderCohort.sku_id == sku_id,
-            )
-            .order_by(ProductOrderCohort.cohort_start.desc())
-        )
-    )
-    ret_date = returned_at.date() if returned_at else None
-    for row in rows:
-        if ret_date and row.cohort_start <= ret_date <= row.cohort_end:
-            return row
-    return rows[0] if rows else None
-
-
-def import_cohorts(db: Session, workspace_id: UUID, project_id: UUID, rows: list[dict]) -> int:
-    """Import legacy eligible_order_cohorts rows (backwards-compatible)."""
-    saved = 0
-    for row in rows:
-        sku = normalize_sku(row.get("sku"))
-        db.add(
-            EligibleOrderCohort(
-                workspace_id=workspace_id,
-                project_id=project_id,
-                sku=sku,
-                variant=_norm(row.get("variant")),
-                size=_norm(row.get("size")),
-                cohort_label=_norm(row.get("cohort_label") or row.get("label")),
-                window_start=_parse_dt(row.get("window_start")),
-                window_end=_parse_dt(row.get("window_end")),
-                eligible_orders=int(row["eligible_orders"]) if row.get("eligible_orders") not in (None, "") else None,
-            )
-        )
-        saved += 1
-    db.flush()
-    return saved
-
-
-def upsert_order_cohorts(
-    db: Session,
-    workspace_id: UUID,
-    project_id: UUID,
-    rows: list[dict],
-) -> dict:
-    """Idempotent upsert into `product_order_cohorts` on (workspace_id, project_id, sku_id, cohort_start, cohort_end, channel)."""
-    saved = 0
-    errors: list[dict] = []
-    cohorts_out: list[dict] = []
-
-    for idx, raw in enumerate(rows, start=1):
-        sku_id_val = raw.get("sku_id")
-        sku_code = normalize_sku(raw.get("sku") or raw.get("product_sku"))
-        sku_row: ProductCatalogSku | None = None
-        if sku_id_val:
-            sku_row = db.get(ProductCatalogSku, UUID(str(sku_id_val)))
-        elif sku_code:
-            sku_row = resolve_or_register_sku(db, workspace_id, project_id, sku=sku_code)
-        if sku_row is None or sku_row.workspace_id != workspace_id or sku_row.project_id != project_id:
-            errors.append({"row_number": idx, "error_reason": "Valid sku or sku_id is required"})
-            continue
-
-        c_start = _parse_date(raw.get("cohort_start") or raw.get("window_start")) or date.today().replace(day=1)
-        c_end = _parse_date(raw.get("cohort_end") or raw.get("window_end")) or date.today()
-        if c_end < c_start:
-            errors.append({"row_number": idx, "error_reason": "cohort_end cannot precede cohort_start"})
-            continue
-
-        try:
-            elig = int(raw.get("eligible_orders"))
-            if elig < 0:
-                raise ValueError("eligible_orders must be >= 0")
-        except (TypeError, ValueError):
-            errors.append({"row_number": idx, "error_reason": "eligible_orders must be a non-negative integer"})
-            continue
-
-        channel = (_norm(raw.get("channel")) or "all").lower()
-        stmt = (
-            pg_insert(ProductOrderCohort)
-            .values(
-                workspace_id=workspace_id,
-                project_id=project_id,
-                sku_id=sku_row.id,
-                cohort_start=c_start,
-                cohort_end=c_end,
-                channel=channel,
-                eligible_orders=elig,
-            )
-            .on_conflict_do_update(
-                constraint="product_order_cohorts_uidx",
-                set_={
-                    "eligible_orders": elig,
-                    "updated_at": datetime.now(timezone.utc),
-                },
-            )
-            .returning(ProductOrderCohort)
-        )
-        cohort_obj = db.scalar(stmt)
-        assert cohort_obj is not None
-        saved += 1
-        cohorts_out.append(
-            {
-                "id": str(cohort_obj.id),
-                "sku_id": str(sku_row.id),
-                "sku": sku_row.sku,
-                "product_name": sku_row.product_name,
-                "cohort_start": cohort_obj.cohort_start.isoformat(),
-                "cohort_end": cohort_obj.cohort_end.isoformat(),
-                "channel": cohort_obj.channel,
-                "eligible_orders": cohort_obj.eligible_orders,
-            }
-        )
-    db.flush()
-    return {"accepted": saved, "rejected": len(errors), "cohorts": cohorts_out, "errors": errors}
-
-
-def list_order_cohorts(db: Session, workspace_id: UUID, project_id: UUID, sku: str | None = None) -> list[dict]:
-    by_id, _ = build_sku_lookup(db, workspace_id, project_id)
-    norm_sku = normalize_sku(sku)
-    out: list[dict] = []
-    for ch in db.scalars(
-        select(ProductOrderCohort)
-        .where(
-            ProductOrderCohort.workspace_id == workspace_id,
-            ProductOrderCohort.project_id == project_id,
-        )
-        .order_by(ProductOrderCohort.cohort_start.desc())
-    ):
-        info = by_id.get(ch.sku_id) or {}
-        code = info.get("product_sku") or ""
-        if norm_sku and code.upper() != norm_sku:
-            continue
-        out.append(
-            {
-                "id": str(ch.id),
-                "sku_id": str(ch.sku_id),
-                "sku": code,
-                "product_name": info.get("product_name"),
-                "category_name": info.get("category_name"),
-                "cohort_start": ch.cohort_start.isoformat(),
-                "cohort_end": ch.cohort_end.isoformat(),
-                "channel": ch.channel,
-                "eligible_orders": ch.eligible_orders,
-            }
-        )
-    for ch in db.scalars(
-        select(EligibleOrderCohort)
-        .where(
-            EligibleOrderCohort.workspace_id == workspace_id,
-            EligibleOrderCohort.project_id == project_id,
-        )
-        .order_by(EligibleOrderCohort.created_at.desc())
-    ):
-        if norm_sku and (ch.sku or "").upper() != norm_sku:
-            continue
-        out.append(
-            {
-                "id": str(ch.id),
-                "sku_id": None,
-                "sku": ch.sku,
-                "product_name": None,
-                "category_name": None,
-                "cohort_start": ch.window_start.date().isoformat() if ch.window_start else None,
-                "cohort_end": ch.window_end.date().isoformat() if ch.window_end else None,
-                "channel": "all",
-                "eligible_orders": ch.eligible_orders,
-            }
-        )
+        out[row.sku.upper()] = row
+        for alias in row.aliases or []:
+            if alias:
+                out[str(alias).strip().upper()] = row
     return out
 
 
-def import_returns(
+def _record_error(
     db: Session,
     *,
     workspace_id: UUID,
     project_id: UUID,
-    actor_id: UUID,
-    returns: list[dict],
-    catalog: list[dict] | None = None,
-    cohorts: list[dict] | None = None,
-    file_meta: LocalFileMeta | None = None,
-    auto_register_sku: bool = False,
-) -> dict:
-    if catalog:
-        upsert_catalog_rows(db, workspace_id, project_id, catalog)
-    if cohorts:
-        import_cohorts(db, workspace_id, project_id, cohorts)
-    source = get_or_create_source(
-        db,
-        workspace_id=workspace_id,
-        project_id=project_id,
-        source_type="internal",
-        source_id=None,
-        display_name="returns-upload",
-        dataset_type="owned",
-        file_meta=file_meta,
+    batch_id: UUID,
+    row_number: int | None,
+    external_return_id: str | None,
+    error_code: str,
+    error_reason: str,
+) -> dict[str, Any]:
+    db.add(
+        ReturnImportError(
+            workspace_id=workspace_id,
+            project_id=project_id,
+            import_batch_id=batch_id,
+            row_number=row_number,
+            external_return_id=external_return_id,
+            error_code=error_code,
+            error_reason=error_reason,
+        )
     )
-    rules = load_tenant_rules(db, workspace_id, project_id)
-    get_active_taxonomy(db, workspace_id, project_id)
-    batch_id = uuid4()
-    accepted = 0
-    updated = 0
-    errors: list[dict] = []
-    classified = 0
-
-    # Prefetch tenant catalog, cohorts, and existing order returns in bulk (4 queries instead of 4*N!)
-    catalog_by_sku: dict[str, list[ProductCatalogSku]] = {}
-    for crow in db.scalars(
-        select(ProductCatalogSku).where(
-            ProductCatalogSku.project_id == project_id,
-            ProductCatalogSku.active.is_(True),
-        )
-    ):
-        catalog_by_sku.setdefault(crow.sku.upper(), []).append(crow)
-
-    order_cohorts_by_sku_id: dict[UUID, list[ProductOrderCohort]] = {}
-    for ch in db.scalars(
-        select(ProductOrderCohort)
-        .where(ProductOrderCohort.project_id == project_id)
-        .order_by(ProductOrderCohort.cohort_start.desc())
-    ):
-        order_cohorts_by_sku_id.setdefault(ch.sku_id, []).append(ch)
-
-    legacy_cohorts_by_sku: dict[str, list[EligibleOrderCohort]] = {}
-    for ch in db.scalars(
-        select(EligibleOrderCohort).where(EligibleOrderCohort.project_id == project_id)
-    ):
-        if ch.sku:
-            legacy_cohorts_by_sku.setdefault(ch.sku.upper(), []).append(ch)
-
-    existing_returns_by_key: dict[tuple[str, UUID], ProductReturn] = {}
-    for er in db.scalars(
-        select(ProductReturn).where(
-            ProductReturn.workspace_id == workspace_id,
-            ProductReturn.project_id == project_id,
-            ProductReturn.order_id.is_not(None),
-            ProductReturn.catalog_sku_id.is_not(None),
-        )
-    ):
-        if er.order_id and er.catalog_sku_id:
-            existing_returns_by_key[(er.order_id, er.catalog_sku_id)] = er
-
-    def _match_catalog_cached(sku_code: str, variant_val: str | None, size_val: str | None) -> ProductCatalogSku | None:
-        candidates = catalog_by_sku.get(sku_code, [])
-        for crow in candidates:
-            if (crow.variant or None) == variant_val and (crow.size or None) == size_val:
-                return crow
-        for crow in candidates:
-            if variant_val and (crow.variant or None) not in (None, variant_val):
-                continue
-            if size_val and (crow.size or None) not in (None, size_val):
-                continue
-            return crow
-        return None
-
-    def _match_order_cohort_cached(sku_id_val: UUID | None, ret_dt: datetime | None) -> ProductOrderCohort | None:
-        if sku_id_val is None:
-            return None
-        candidates = order_cohorts_by_sku_id.get(sku_id_val, [])
-        ret_d = ret_dt.date() if ret_dt else None
-        for ch in candidates:
-            if ret_d and ch.cohort_start <= ret_d <= ch.cohort_end:
-                return ch
-        return candidates[0] if candidates else None
-
-    def _match_legacy_cohort_cached(
-        sku_code: str, variant_val: str | None, size_val: str | None, ret_dt: datetime | None
-    ) -> EligibleOrderCohort | None:
-        candidates = legacy_cohorts_by_sku.get(sku_code, [])
-        for ch in candidates:
-            if variant_val and ch.variant not in (None, variant_val):
-                continue
-            if size_val and ch.size not in (None, size_val):
-                continue
-            if ret_dt and ch.window_start and ret_dt < ch.window_start:
-                continue
-            if ret_dt and ch.window_end and ret_dt > ch.window_end:
-                continue
-            return ch
-        return candidates[0] if candidates else None
-
-    for index, raw in enumerate(returns, start=1):
-        sku = normalize_sku(raw.get("sku") or raw.get("product_sku"))
-        variant = _norm(raw.get("variant"))
-        size = _norm(raw.get("size"))
-        explicit_defect = _norm(raw.get("defect_code") or raw.get("defect"))
-        order_id = _norm(raw.get("order_id"))
-        external_id = _norm(raw.get("external_id")) or order_id or f"return-{uuid4().hex[:8]}-{index}"
-        if not sku:
-            errors.append(
-                write_import_error(
-                    db,
-                    workspace_id=workspace_id,
-                    project_id=project_id,
-                    source_id=source.id,
-                    batch_id=batch_id,
-                    row_number=index,
-                    external_id=external_id,
-                    error_code="schema",
-                    error_reason=f"Row {index}: SKU is required",
-                    tenant_rules=rules,
-                )
-            )
-            continue
-        catalog_row = _match_catalog_cached(sku, variant, size)
-        if catalog_row is None and auto_register_sku:
-            catalog_row = resolve_or_register_sku(
-                db,
-                workspace_id,
-                project_id,
-                sku=sku,
-                product_name=_norm(raw.get("product_name")),
-                brand=_norm(raw.get("brand") or raw.get("company_name")),
-                category_name=_norm(raw.get("category_name") or raw.get("category")),
-                variant=variant,
-                size=size,
-                defect_codes=[explicit_defect] if explicit_defect else [],
-            )
-            if catalog_row is not None:
-                catalog_by_sku.setdefault(catalog_row.sku.upper(), []).append(catalog_row)
-        if catalog_row is None:
-            errors.append(
-                write_import_error(
-                    db,
-                    workspace_id=workspace_id,
-                    project_id=project_id,
-                    source_id=source.id,
-                    batch_id=batch_id,
-                    row_number=index,
-                    external_id=external_id,
-                    error_code="schema",
-                    error_reason=f"Row {index}: SKU {sku} is not in the tenant catalog",
-                    tenant_rules=rules,
-                )
-            )
-            continue
-        if variant and catalog_row.variant and catalog_row.variant != variant:
-            errors.append(
-                write_import_error(
-                    db,
-                    workspace_id=workspace_id,
-                    project_id=project_id,
-                    source_id=source.id,
-                    batch_id=batch_id,
-                    row_number=index,
-                    external_id=external_id,
-                    error_code="schema",
-                    error_reason=f"Row {index}: variant {variant} is not valid for SKU {sku}",
-                    tenant_rules=rules,
-                )
-            )
-            continue
-        if size and catalog_row.size and catalog_row.size != size:
-            errors.append(
-                write_import_error(
-                    db,
-                    workspace_id=workspace_id,
-                    project_id=project_id,
-                    source_id=source.id,
-                    batch_id=batch_id,
-                    row_number=index,
-                    external_id=external_id,
-                    error_code="schema",
-                    error_reason=f"Row {index}: size {size} is not valid for SKU {sku}",
-                    tenant_rules=rules,
-                )
-            )
-            continue
-        allowed_defects = [code for code in (catalog_row.defect_codes or []) if code]
-        if explicit_defect and allowed_defects and explicit_defect not in allowed_defects and not auto_register_sku:
-            errors.append(
-                write_import_error(
-                    db,
-                    workspace_id=workspace_id,
-                    project_id=project_id,
-                    source_id=source.id,
-                    batch_id=batch_id,
-                    row_number=index,
-                    external_id=external_id,
-                    error_code="schema",
-                    error_reason=f"Row {index}: defect code {explicit_defect} is not valid for SKU {sku}",
-                    tenant_rules=rules,
-                )
-            )
-            continue
-
-        # Check idempotent deduplication on (workspace_id, project_id, order_id, catalog_sku_id)
-        existing_return: ProductReturn | None = (
-            existing_returns_by_key.get((order_id, catalog_row.id)) if order_id else None
-        )
-
-        comment = raw.get("return_reason_text") or raw.get("comment") or raw.get("text") or raw.get("review")
-        feedback_id = existing_return.feedback_id if existing_return else None
-        comment_redacted = existing_return.comment_redacted if existing_return else None
-        inferred_defect: str | None = None
-
-        if isinstance(comment, str) and comment.strip():
-            redaction = redact_text(comment, tenant_rules=rules, vault_originals=False)
-            comment_redacted = redaction.redacted_text
-            ingest = ingest_canonical_records(
-                db,
-                workspace_id=workspace_id,
-                project_id=project_id,
-                actor_id=actor_id,
-                source=source,
-                rows=[
-                    {
-                        "external_id": f"return-{order_id or external_id}-{sku}",
-                        "text": comment,
-                        "product_sku": sku,
-                        "record_type": "return",
-                    }
-                ],
-                dataset_type="owned",
-                record_type="return",
-            )
-            if ingest.get("items"):
-                feedback_id = UUID(str(ingest["items"][0]["id"]))
-                item = db.get(FeedbackItem, feedback_id)
-                if item:
-                    job = analyze_item(db, item)
-                    classified += 1
-                    if job and isinstance(job.pipeline_trace, dict):
-                        inferred_defect = job.pipeline_trace.get("inferred_defect_code")
-            if not inferred_defect:
-                inferred_defect = infer_defect_code(comment_redacted)
-
-        if explicit_defect:
-            final_defect = explicit_defect
-            defect_source = "explicit"
-        elif inferred_defect:
-            final_defect = inferred_defect
-            defect_source = "inferred_nlp"
-        else:
-            final_defect = None
-            defect_source = "explicit"
-
-        returned_at = _parse_dt(raw.get("returned_at") or raw.get("timestamp"))
-        order_cohort = _match_order_cohort_cached(catalog_row.id, returned_at)
-        legacy_cohort = _match_legacy_cohort_cached(sku, variant, size, returned_at)
-        if order_cohort is None and legacy_cohort is None and raw.get("eligible_orders") not in (None, ""):
-            new_cohort = EligibleOrderCohort(
-                workspace_id=workspace_id,
-                project_id=project_id,
-                sku=sku,
-                variant=variant,
-                size=size,
-                eligible_orders=int(raw["eligible_orders"]),
-            )
-            db.add(new_cohort)
-            db.flush()
-            legacy_cohort = new_cohort
-            legacy_cohorts_by_sku.setdefault(sku, []).append(new_cohort)
-
-        qa_task_id = raw.get("qa_task_id")
-        if existing_return is not None:
-            existing_return.variant = variant or existing_return.variant
-            existing_return.size = size or existing_return.size
-            existing_return.defect_code = final_defect or existing_return.defect_code
-            existing_return.defect_source = defect_source
-            existing_return.returned_at = returned_at or existing_return.returned_at
-            existing_return.eligible_cohort_id = legacy_cohort.id if legacy_cohort else existing_return.eligible_cohort_id
-            existing_return.cohort_id = order_cohort.id if order_cohort else existing_return.cohort_id
-            existing_return.feedback_id = feedback_id
-            existing_return.comment_redacted = comment_redacted
-            existing_return.updated_at = datetime.now(timezone.utc)
-            updated += 1
-        else:
-            new_ret = ProductReturn(
-                workspace_id=workspace_id,
-                project_id=project_id,
-                catalog_sku_id=catalog_row.id,
-                sku=sku,
-                variant=variant,
-                size=size,
-                defect_code=final_defect,
-                defect_source=defect_source,
-                order_id=order_id,
-                returned_at=returned_at,
-                eligible_cohort_id=legacy_cohort.id if legacy_cohort else None,
-                cohort_id=order_cohort.id if order_cohort else None,
-                qa_task_id=UUID(str(qa_task_id)) if qa_task_id else None,
-                dataset_type="owned",
-                feedback_id=feedback_id,
-                comment_redacted=comment_redacted,
-            )
-            db.add(new_ret)
-            if order_id:
-                existing_returns_by_key[(order_id, catalog_row.id)] = new_ret
-        accepted += 1
-    refresh_insights(db, workspace_id, project_id, dataset_types={"owned"})
-    db.flush()
     return {
-        "accepted": accepted,
-        "updated": updated,
-        "rejected": len(errors),
-        "classified_comments": classified,
-        "errors": errors,
-        "source_id": str(source.id),
-        "import_batch_id": str(batch_id),
+        "row_number": row_number,
+        "external_return_id": external_return_id,
+        "error_code": error_code,
+        "error_reason": error_reason,
     }
 
 
-def return_rate_summary(
+def preview_or_import_returns(
+    db: Session,
+    *,
+    workspace_id: UUID,
+    project_id: UUID,
+    rows: list[dict[str, Any]],
+    source: str,
+    dry_run: bool = False,
+    file_meta: dict[str, Any] | None = None,
+    column_map: dict[str, str] | None = None,
+) -> dict[str, Any]:
+    batch_id = uuid4()
+    sku_map = _sku_lookup(db, workspace_id, project_id)
+    accepted = 0
+    duplicates = 0
+    unmapped = 0
+    rejected = 0
+    errors: list[dict[str, Any]] = []
+    preview: list[dict[str, Any]] = []
+    created_returns: dict[str, ProductReturn] = {}
+
+    for index, raw in enumerate(rows, start=1):
+        if not isinstance(raw, dict):
+            rejected += 1
+            errors.append(
+                _record_error(
+                    db,
+                    workspace_id=workspace_id,
+                    project_id=project_id,
+                    batch_id=batch_id,
+                    row_number=index,
+                    external_return_id=None,
+                    error_code="malformed",
+                    error_reason=f"Row {index}: record must be an object",
+                )
+            )
+            continue
+        external_return_id = str(_pick(raw, "external_return_id", column_map) or "").strip()
+        sku_code = normalize_sku(_pick(raw, "sku", column_map))
+        try:
+            if not external_return_id:
+                raise ValueError("external_return_id is required")
+            if not sku_code:
+                raise ValueError("sku is required")
+            quantity = parse_quantity(_pick(raw, "quantity", column_map))
+            return_date = parse_return_datetime(_pick(raw, "return_date", column_map))
+        except ValueError as exc:
+            rejected += 1
+            errors.append(
+                _record_error(
+                    db,
+                    workspace_id=workspace_id,
+                    project_id=project_id,
+                    batch_id=batch_id,
+                    row_number=index,
+                    external_return_id=external_return_id or None,
+                    error_code="validation",
+                    error_reason=str(exc),
+                )
+            )
+            continue
+
+        row_source = str(_pick(raw, "source", column_map) or source or "csv").strip().lower() or "csv"
+        existing = db.scalar(
+            select(ProductReturn).where(
+                ProductReturn.workspace_id == workspace_id,
+                ProductReturn.project_id == project_id,
+                ProductReturn.source == row_source,
+                ProductReturn.external_return_id == external_return_id,
+            )
+        )
+        item_ext = str(_pick(raw, "external_item_id", column_map) or f"{external_return_id}:{sku_code}:{index}").strip()
+        if existing is not None:
+            dup_item = db.scalar(
+                select(ProductReturnItem).where(
+                    ProductReturnItem.return_id == existing.id,
+                    ProductReturnItem.external_item_id == item_ext,
+                )
+            )
+            if dup_item is not None:
+                duplicates += 1
+                preview.append(
+                    {
+                        "row_number": index,
+                        "external_return_id": external_return_id,
+                        "sku": sku_code,
+                        "status": "duplicate",
+                    }
+                )
+                continue
+
+        sku_row = sku_map.get(sku_code)
+        classified = classify_return_reason(
+            str(_pick(raw, "customer_reason", column_map) or "") or None,
+            str(_pick(raw, "return_reason_code", column_map) or "") or None,
+        )
+        feedback_id = None
+        raw_feedback = _pick(raw, "feedback_id", column_map)
+        if raw_feedback:
+            try:
+                candidate = UUID(str(raw_feedback))
+            except ValueError:
+                rejected += 1
+                errors.append(
+                    _record_error(
+                        db,
+                        workspace_id=workspace_id,
+                        project_id=project_id,
+                        batch_id=batch_id,
+                        row_number=index,
+                        external_return_id=external_return_id,
+                        error_code="validation",
+                        error_reason="feedback_id must be a UUID",
+                    )
+                )
+                continue
+            fb = db.get(FeedbackItem, candidate)
+            if (
+                fb is None
+                or fb.workspace_id != workspace_id
+                or fb.project_id != project_id
+                or fb.dataset_type != "owned"
+            ):
+                rejected += 1
+                errors.append(
+                    _record_error(
+                        db,
+                        workspace_id=workspace_id,
+                        project_id=project_id,
+                        batch_id=batch_id,
+                        row_number=index,
+                        external_return_id=external_return_id,
+                        error_code="feedback_link",
+                        error_reason="feedback_id must refer to an owned feedback record in this project",
+                    )
+                )
+                continue
+            feedback_id = fb.id
+
+        status = "unmapped" if sku_row is None else "received"
+        preview.append(
+            {
+                "row_number": index,
+                "external_return_id": external_return_id,
+                "sku": sku_code,
+                "quantity": quantity,
+                "return_reason_code": classified["return_reason_code"],
+                "status": status if sku_row else "unmapped",
+                "mapped_sku_id": str(sku_row.id) if sku_row else None,
+            }
+        )
+        if dry_run:
+            if sku_row is None:
+                unmapped += 1
+            else:
+                accepted += 1
+            continue
+
+        ret = existing or created_returns.get(f"{row_source}:{external_return_id}")
+        if ret is None:
+            ret = ProductReturn(
+                workspace_id=workspace_id,
+                project_id=project_id,
+                external_return_id=external_return_id,
+                order_id=str(_pick(raw, "order_id", column_map) or "").strip() or None,
+                return_date=return_date,
+                return_status=str(_pick(raw, "return_status", column_map) or "received").strip().lower()
+                if str(_pick(raw, "return_status", column_map) or "received").strip().lower() in RETURN_STATUSES
+                else "received",
+                source=row_source,
+                source_metadata={
+                    "import_batch_id": str(batch_id),
+                    "file": file_meta or {},
+                    "original_row": {str(k): (None if v is None else str(v)) for k, v in raw.items()},
+                },
+            )
+            db.add(ret)
+            db.flush()
+            created_returns[f"{row_source}:{external_return_id}"] = ret
+
+        item = ProductReturnItem(
+            workspace_id=workspace_id,
+            project_id=project_id,
+            return_id=ret.id,
+            sku_id=sku_row.id if sku_row else None,
+            sku_code=sku_code,
+            external_item_id=item_ext,
+            quantity=quantity,
+            variant=str(_pick(raw, "variant", column_map) or (sku_row.variant if sku_row else "") or "").strip() or None,
+            size=str(_pick(raw, "size", column_map) or (sku_row.size if sku_row else "") or "").strip() or None,
+            customer_reason=classified["customer_reason"],
+            return_reason_code=classified["return_reason_code"],
+            reason_category=classified["reason_category"],
+            defect_code=classified["defect_code"],
+            item_status=status,
+            feedback_id=feedback_id,
+        )
+        db.add(item)
+        db.flush()
+        if sku_row is None:
+            unmapped += 1
+        else:
+            accepted += 1
+            inspection = QaInspection(
+                workspace_id=workspace_id,
+                project_id=project_id,
+                return_item_id=item.id,
+                inspection_status="pending",
+            )
+            db.add(inspection)
+            db.flush()
+            db.add(
+                QaInspectionEvent(
+                    workspace_id=workspace_id,
+                    project_id=project_id,
+                    inspection_id=inspection.id,
+                    action="created",
+                    after_json={"inspection_status": "pending"},
+                )
+            )
+
+    db.flush()
+    return {
+        "import_batch_id": str(batch_id),
+        "dry_run": dry_run,
+        "accepted": accepted,
+        "unmapped": unmapped,
+        "duplicates": duplicates,
+        "rejected": rejected,
+        "errors": errors,
+        "preview": preview,
+        "note": "Unknown SKUs are queued for manual mapping. New catalog products are not created from return files.",
+    }
+
+
+def _item_payload(db: Session, item: ProductReturnItem) -> dict[str, Any]:
+    sku = db.get(ProductCatalogSku, item.sku_id) if item.sku_id else None
+    inspections = list(
+        db.scalars(
+            select(QaInspection)
+            .where(QaInspection.return_item_id == item.id)
+            .order_by(QaInspection.created_at.desc())
+        )
+    )
+    latest = inspections[0] if inspections else None
+    feedback = db.get(FeedbackItem, item.feedback_id) if item.feedback_id else None
+    return {
+        "id": str(item.id),
+        "return_id": str(item.return_id),
+        "sku_id": str(item.sku_id) if item.sku_id else None,
+        "sku_code": item.sku_code,
+        "product_name": sku.product_name if sku else None,
+        "brand": sku.brand if sku else None,
+        "category_name": sku.category_name if sku else None,
+        "variant": item.variant or (sku.variant if sku else None),
+        "size": item.size or (sku.size if sku else None),
+        "quantity": item.quantity,
+        "customer_reason": item.customer_reason,
+        "return_reason_code": item.return_reason_code,
+        "reason_category": item.reason_category,
+        "defect_code": item.defect_code,
+        "qa_confirmed_defect_code": item.qa_confirmed_defect_code,
+        "item_status": item.item_status,
+        "feedback_id": str(item.feedback_id) if item.feedback_id else None,
+        "linked_feedback": None
+        if feedback is None
+        else {
+            "id": str(feedback.id),
+            "external_id": feedback.external_id,
+            "text": feedback.redacted_original,
+            "overall_sentiment": feedback.overall_sentiment,
+            "dataset_type": feedback.dataset_type,
+        },
+        "inspection": None if latest is None else inspection_payload(db, latest),
+        "created_at": item.created_at.isoformat() if item.created_at else None,
+    }
+
+
+def inspection_payload(db: Session, row: QaInspection) -> dict[str, Any]:
+    events = list(
+        db.scalars(
+            select(QaInspectionEvent)
+            .where(QaInspectionEvent.inspection_id == row.id)
+            .order_by(QaInspectionEvent.created_at.asc())
+        )
+    )
+    return {
+        "id": str(row.id),
+        "return_item_id": str(row.return_item_id),
+        "inspection_status": row.inspection_status,
+        "inspected_at": row.inspected_at.isoformat() if row.inspected_at else None,
+        "qa_result": row.qa_result,
+        "confirmed_defect_code": row.confirmed_defect_code,
+        "qa_notes": row.qa_notes,
+        "disposition": row.disposition,
+        "history": [
+            {
+                "id": str(ev.id),
+                "action": ev.action,
+                "before": ev.before_json,
+                "after": ev.after_json,
+                "created_at": ev.created_at.isoformat() if ev.created_at else None,
+            }
+            for ev in events
+        ],
+        "created_at": row.created_at.isoformat() if row.created_at else None,
+        "updated_at": row.updated_at.isoformat() if row.updated_at else None,
+    }
+
+
+def return_payload(db: Session, row: ProductReturn) -> dict[str, Any]:
+    items = list(
+        db.scalars(
+            select(ProductReturnItem)
+            .where(ProductReturnItem.return_id == row.id)
+            .order_by(ProductReturnItem.created_at.asc())
+        )
+    )
+    return {
+        "id": str(row.id),
+        "external_return_id": row.external_return_id,
+        "order_id": row.order_id,
+        "return_date": row.return_date.isoformat() if row.return_date else None,
+        "return_status": row.return_status,
+        "source": row.source,
+        "source_metadata": row.source_metadata or {},
+        "items": [_item_payload(db, item) for item in items],
+        "created_at": row.created_at.isoformat() if row.created_at else None,
+        "updated_at": row.updated_at.isoformat() if row.updated_at else None,
+    }
+
+
+def list_returns(
     db: Session,
     workspace_id: UUID,
     project_id: UUID,
     *,
-    sku: str | None = None,
+    q: str | None = None,
     brand: str | None = None,
     category_name: str | None = None,
-    window_start: datetime | None = None,
-    window_end: datetime | None = None,
-) -> dict:
-    norm_sku = normalize_sku(sku)
-    sku_by_id, sku_by_code = build_sku_lookup(db, workspace_id, project_id)
+    sku: str | None = None,
+    reason: str | None = None,
+    qa_status: str | None = None,
+    defect_type: str | None = None,
+    start: datetime | None = None,
+    end: datetime | None = None,
+    page: int = 1,
+    page_size: int = 25,
+) -> dict[str, Any]:
+    stmt = select(ProductReturn).where(
+        ProductReturn.workspace_id == workspace_id,
+        ProductReturn.project_id == project_id,
+    )
+    if start:
+        stmt = stmt.where(or_(ProductReturn.return_date.is_(None), ProductReturn.return_date >= start))
+    if end:
+        stmt = stmt.where(or_(ProductReturn.return_date.is_(None), ProductReturn.return_date <= end))
+    rows = list(db.scalars(stmt.order_by(ProductReturn.created_at.desc())))
+    payloads = [return_payload(db, row) for row in rows]
 
-    new_cohorts = list(
+    def _keep(payload: dict[str, Any]) -> bool:
+        items = payload["items"]
+        if q:
+            blob = " ".join(
+                [
+                    payload.get("external_return_id") or "",
+                    payload.get("order_id") or "",
+                    *[
+                        " ".join(
+                            str(it.get(k) or "")
+                            for k in ("sku_code", "product_name", "customer_reason", "return_reason_code")
+                        )
+                        for it in items
+                    ],
+                ]
+            ).lower()
+            if q.lower() not in blob:
+                return False
+        if brand and not any((it.get("brand") or "").lower() == brand.lower() for it in items):
+            return False
+        if category_name and not any((it.get("category_name") or "").lower() == category_name.lower() for it in items):
+            return False
+        if sku and not any((it.get("sku_code") or "").upper() == sku.upper() for it in items):
+            return False
+        if reason and not any((it.get("return_reason_code") or "") == reason for it in items):
+            return False
+        if defect_type and not any((it.get("defect_code") or "") == defect_type or (it.get("qa_confirmed_defect_code") or "") == defect_type for it in items):
+            return False
+        if qa_status and not any(((it.get("inspection") or {}).get("inspection_status") == qa_status) for it in items):
+            return False
+        return True
+
+    filtered = [row for row in payloads if _keep(row)]
+    page = max(1, page)
+    page_size = min(max(1, page_size), 100)
+    start_idx = (page - 1) * page_size
+    return {
+        "total": len(filtered),
+        "page": page,
+        "page_size": page_size,
+        "returns": filtered[start_idx : start_idx + page_size],
+    }
+
+
+def get_return(db: Session, workspace_id: UUID, project_id: UUID, return_id: UUID) -> dict[str, Any] | None:
+    row = db.get(ProductReturn, return_id)
+    if row is None or row.workspace_id != workspace_id or row.project_id != project_id:
+        return None
+    return return_payload(db, row)
+
+
+def patch_return(
+    db: Session,
+    workspace_id: UUID,
+    project_id: UUID,
+    return_id: UUID,
+    body: dict[str, Any],
+) -> dict[str, Any]:
+    row = db.get(ProductReturn, return_id)
+    if row is None or row.workspace_id != workspace_id or row.project_id != project_id:
+        raise KeyError("Return not found")
+    if body.get("return_status"):
+        status = str(body["return_status"]).strip().lower()
+        if status not in RETURN_STATUSES:
+            raise ValueError("Invalid return_status")
+        row.return_status = status
+    if "order_id" in body:
+        row.order_id = str(body.get("order_id") or "").strip() or None
+    items = body.get("items") or []
+    for patch in items:
+        item_id = UUID(str(patch.get("id")))
+        item = db.get(ProductReturnItem, item_id)
+        if item is None or item.return_id != row.id:
+            raise KeyError("Return item not found")
+        patch_return_item(db, workspace_id, project_id, item, patch)
+    row.updated_at = datetime.now(timezone.utc)
+    db.flush()
+    return return_payload(db, row)
+
+
+def patch_return_item(
+    db: Session,
+    workspace_id: UUID,
+    project_id: UUID,
+    item: ProductReturnItem,
+    patch: dict[str, Any],
+) -> ProductReturnItem:
+    if item.workspace_id != workspace_id or item.project_id != project_id:
+        raise KeyError("Return item not found")
+    if "return_reason_code" in patch and patch["return_reason_code"]:
+        code = str(patch["return_reason_code"]).strip()
+        if code not in CODE_TO_CATEGORY:
+            raise ValueError("Unknown return_reason_code")
+        item.return_reason_code = code
+        item.reason_category = CODE_TO_CATEGORY[code]
+    if "feedback_id" in patch:
+        raw = patch.get("feedback_id")
+        if not raw:
+            item.feedback_id = None
+        else:
+            fb = db.get(FeedbackItem, UUID(str(raw)))
+            if fb is None or fb.workspace_id != workspace_id or fb.project_id != project_id or fb.dataset_type != "owned":
+                raise ValueError("feedback_id must refer to an owned feedback record in this project")
+            item.feedback_id = fb.id
+    if patch.get("sku_id") or patch.get("sku"):
+        sku_row = None
+        if patch.get("sku_id"):
+            sku_row = db.get(ProductCatalogSku, UUID(str(patch["sku_id"])))
+        elif patch.get("sku"):
+            sku_row = db.scalar(
+                select(ProductCatalogSku).where(
+                    ProductCatalogSku.workspace_id == workspace_id,
+                    ProductCatalogSku.project_id == project_id,
+                    ProductCatalogSku.sku == normalize_sku(patch.get("sku")),
+                )
+            )
+        if sku_row is None or sku_row.workspace_id != workspace_id or sku_row.project_id != project_id:
+            raise ValueError("SKU was not found in this project's catalog")
+        item.sku_id = sku_row.id
+        item.sku_code = sku_row.sku
+        item.variant = item.variant or sku_row.variant
+        item.size = item.size or sku_row.size
+        if item.item_status == "unmapped":
+            item.item_status = "received"
+            existing_open = db.scalar(
+                select(QaInspection).where(
+                    QaInspection.return_item_id == item.id,
+                    QaInspection.inspection_status.in_(("pending", "in_progress")),
+                )
+            )
+            if existing_open is None:
+                inspection = QaInspection(
+                    workspace_id=workspace_id,
+                    project_id=project_id,
+                    return_item_id=item.id,
+                    inspection_status="pending",
+                )
+                db.add(inspection)
+                db.flush()
+                db.add(
+                    QaInspectionEvent(
+                        workspace_id=workspace_id,
+                        project_id=project_id,
+                        inspection_id=inspection.id,
+                        action="created_after_mapping",
+                        after_json={"inspection_status": "pending"},
+                    )
+                )
+    item.updated_at = datetime.now(timezone.utc)
+    db.flush()
+    return item
+
+
+def list_unmapped(db: Session, workspace_id: UUID, project_id: UUID) -> list[dict[str, Any]]:
+    rows = list(
         db.scalars(
-            select(ProductOrderCohort).where(
-                ProductOrderCohort.workspace_id == workspace_id,
-                ProductOrderCohort.project_id == project_id,
+            select(ProductReturnItem).where(
+                ProductReturnItem.workspace_id == workspace_id,
+                ProductReturnItem.project_id == project_id,
+                ProductReturnItem.item_status == "unmapped",
             )
         )
     )
-    legacy_cohorts = list(
-        db.scalars(
-            select(EligibleOrderCohort).where(
-                EligibleOrderCohort.workspace_id == workspace_id,
-                EligibleOrderCohort.project_id == project_id,
-            )
+    return [_item_payload(db, row) for row in rows]
+
+
+def start_or_create_inspection(
+    db: Session,
+    *,
+    workspace_id: UUID,
+    project_id: UUID,
+    return_id: UUID,
+    return_item_id: UUID | None,
+    actor_id: UUID | None,
+) -> dict[str, Any]:
+    ret = db.get(ProductReturn, return_id)
+    if ret is None or ret.workspace_id != workspace_id or ret.project_id != project_id:
+        raise KeyError("Return not found")
+    items = list(db.scalars(select(ProductReturnItem).where(ProductReturnItem.return_id == ret.id)))
+    if return_item_id:
+        item = next((row for row in items if row.id == return_item_id), None)
+    elif len(items) == 1:
+        item = items[0]
+    else:
+        raise ValueError("return_item_id is required when a return has multiple products")
+    if item is None:
+        raise KeyError("Return item not found")
+    if item.item_status == "unmapped" or item.sku_id is None:
+        raise ValueError("Map the SKU before starting a QA inspection")
+    open_row = db.scalar(
+        select(QaInspection).where(
+            QaInspection.return_item_id == item.id,
+            QaInspection.inspection_status.in_(("pending", "in_progress")),
         )
     )
+    if open_row is None:
+        completed = db.scalar(
+            select(QaInspection).where(
+                QaInspection.return_item_id == item.id,
+                QaInspection.inspection_status == "completed",
+            )
+        )
+        if completed is not None:
+            raise ValueError("This item already has a completed inspection")
+        open_row = QaInspection(
+            workspace_id=workspace_id,
+            project_id=project_id,
+            return_item_id=item.id,
+            inspection_status="pending",
+        )
+        db.add(open_row)
+        db.flush()
+    before = {"inspection_status": open_row.inspection_status}
+    if open_row.inspection_status == "pending":
+        open_row.inspection_status = "in_progress"
+        open_row.updated_at = datetime.now(timezone.utc)
+        item.item_status = "inspecting"
+        ret.return_status = "inspecting"
+        db.add(
+            QaInspectionEvent(
+                workspace_id=workspace_id,
+                project_id=project_id,
+                inspection_id=open_row.id,
+                actor_id=actor_id,
+                action="started",
+                before_json=before,
+                after_json={"inspection_status": "in_progress"},
+            )
+        )
+    db.flush()
+    return inspection_payload(db, open_row)
+
+
+def update_inspection(
+    db: Session,
+    *,
+    workspace_id: UUID,
+    project_id: UUID,
+    inspection_id: UUID,
+    actor_id: UUID | None,
+    body: dict[str, Any],
+) -> dict[str, Any]:
+    row = db.get(QaInspection, inspection_id)
+    if row is None or row.workspace_id != workspace_id or row.project_id != project_id:
+        raise KeyError("Inspection not found")
+    item = db.get(ProductReturnItem, row.return_item_id)
+    before = inspection_payload(db, row)
+    next_status = str(body.get("inspection_status") or row.inspection_status).strip().lower()
+    if next_status not in QA_STATUSES:
+        raise ValueError("Invalid inspection_status")
+    if row.inspection_status == "completed" and next_status != "completed":
+        raise ValueError("Completed inspections cannot be reopened")
+    if row.inspection_status == "pending" and next_status == "completed":
+        raise ValueError("Start the inspection before completing it")
+    if "qa_result" in body and body["qa_result"] is not None:
+        result = str(body["qa_result"]).strip().lower()
+        if result not in QA_RESULTS:
+            raise ValueError("Invalid qa_result")
+        row.qa_result = result
+    if "disposition" in body and body["disposition"] is not None:
+        disposition = str(body["disposition"]).strip().lower()
+        if disposition not in QA_DISPOSITIONS:
+            raise ValueError("Invalid disposition")
+        row.disposition = disposition
+    if "confirmed_defect_code" in body:
+        row.confirmed_defect_code = str(body.get("confirmed_defect_code") or "").strip() or None
+    if "qa_notes" in body:
+        row.qa_notes = str(body.get("qa_notes") or "").strip() or None
+    if next_status == "in_progress" and row.inspection_status == "pending":
+        row.inspection_status = "in_progress"
+    if next_status == "completed":
+        if not row.qa_result:
+            raise ValueError("qa_result is required to complete an inspection")
+        if not row.disposition:
+            raise ValueError("disposition is required to complete an inspection")
+        if row.qa_result == "defect_confirmed" and not row.confirmed_defect_code:
+            row.confirmed_defect_code = item.defect_code if item else None
+        if row.qa_result == "no_defect_found":
+            row.confirmed_defect_code = None
+        row.inspection_status = "completed"
+        row.inspected_at = datetime.now(timezone.utc)
+        if item:
+            item.qa_confirmed_defect_code = row.confirmed_defect_code
+            item.item_status = "closed"
+            siblings = list(db.scalars(select(ProductReturnItem).where(ProductReturnItem.return_id == item.return_id)))
+            if all(s.item_status in {"closed", "unmapped"} or s.id == item.id for s in siblings):
+                ret = db.get(ProductReturn, item.return_id)
+                if ret:
+                    ret.return_status = "closed"
+    row.updated_at = datetime.now(timezone.utc)
+    db.add(
+        QaInspectionEvent(
+            workspace_id=workspace_id,
+            project_id=project_id,
+            inspection_id=row.id,
+            actor_id=actor_id,
+            action="updated",
+            before_json={k: before.get(k) for k in ("inspection_status", "qa_result", "disposition", "confirmed_defect_code")},
+            after_json={
+                "inspection_status": row.inspection_status,
+                "qa_result": row.qa_result,
+                "disposition": row.disposition,
+                "confirmed_defect_code": row.confirmed_defect_code,
+            },
+        )
+    )
+    db.flush()
+    return inspection_payload(db, row)
+
+
+def list_inspections(
+    db: Session,
+    workspace_id: UUID,
+    project_id: UUID,
+    status: str | None = None,
+) -> list[dict[str, Any]]:
+    stmt = select(QaInspection).where(
+        QaInspection.workspace_id == workspace_id,
+        QaInspection.project_id == project_id,
+    )
+    if status:
+        stmt = stmt.where(QaInspection.inspection_status == status)
+    rows = list(db.scalars(stmt.order_by(QaInspection.created_at.desc())))
+    out = []
+    for row in rows:
+        payload = inspection_payload(db, row)
+        item = db.get(ProductReturnItem, row.return_item_id)
+        payload["item"] = _item_payload(db, item) if item else None
+        out.append(payload)
+    return out
+
+
+def _count_map(pairs: list[tuple[Any, int]]) -> dict[str, int]:
+    return {str(key or "unknown"): int(value) for key, value in pairs}
+
+
+def returns_analytics(
+    db: Session,
+    workspace_id: UUID,
+    project_id: UUID,
+    *,
+    start: datetime | None = None,
+    end: datetime | None = None,
+    brand: str | None = None,
+    category_name: str | None = None,
+    sku: str | None = None,
+    reason: str | None = None,
+    qa_status: str | None = None,
+    defect_type: str | None = None,
+) -> dict[str, Any]:
     returns = list(
         db.scalars(
             select(ProductReturn).where(
                 ProductReturn.workspace_id == workspace_id,
                 ProductReturn.project_id == project_id,
-                ProductReturn.dataset_type == "owned",
             )
         )
     )
-
-    def _sku_code_for_new_cohort(ch: ProductOrderCohort) -> str:
-        return (sku_by_id.get(ch.sku_id) or {}).get("product_sku", "").upper()
-
-    if norm_sku:
-        new_cohorts = [c for c in new_cohorts if _sku_code_for_new_cohort(c) == norm_sku]
-        legacy_cohorts = [c for c in legacy_cohorts if (c.sku or "").upper() == norm_sku]
-        returns = [r for r in returns if (r.sku or "").upper() == norm_sku]
-
-    if brand:
-        target_brand = brand.strip().lower()
-        matching = {code for code, info in sku_by_code.items() if (info.get("brand") or "").lower() == target_brand}
-        new_cohorts = [c for c in new_cohorts if _sku_code_for_new_cohort(c) in matching]
-        legacy_cohorts = [c for c in legacy_cohorts if (c.sku or "").upper() in matching]
-        returns = [r for r in returns if (r.sku or "").upper() in matching]
-
-    if category_name:
-        target_cat = category_name.strip().lower()
-        matching = {code for code, info in sku_by_code.items() if (info.get("category_name") or "").lower() == target_cat}
-        new_cohorts = [c for c in new_cohorts if _sku_code_for_new_cohort(c) in matching]
-        legacy_cohorts = [c for c in legacy_cohorts if (c.sku or "").upper() in matching]
-        returns = [r for r in returns if (r.sku or "").upper() in matching]
-
-    w_start_d = window_start.date() if window_start else None
-    w_end_d = window_end.date() if window_end else None
-    if window_start:
-        new_cohorts = [c for c in new_cohorts if c.cohort_end >= w_start_d]
-        legacy_cohorts = [c for c in legacy_cohorts if c.window_end is None or c.window_end >= window_start]
-        returns = [r for r in returns if r.returned_at is None or r.returned_at >= window_start]
-    if window_end:
-        new_cohorts = [c for c in new_cohorts if c.cohort_start <= w_end_d]
-        legacy_cohorts = [c for c in legacy_cohorts if c.window_start is None or c.window_start <= window_end]
-        returns = [r for r in returns if r.returned_at is None or r.returned_at <= window_end]
-
-    eligible_values = [int(c.eligible_orders) for c in new_cohorts] + [
-        int(c.eligible_orders) for c in legacy_cohorts if c.eligible_orders is not None
-    ]
-    eligible_orders = sum(eligible_values) if eligible_values else 0
-    returned_orders = len({(r.order_id or str(r.id), (r.sku or "").upper()) for r in returns})
-    if not eligible_values or eligible_orders == 0:
-        rate = None
-        status = "Unavailable"
-    else:
-        rate = round(100.0 * returned_orders / eligible_orders, 2)
-        status = "ok"
-
-    # Per-SKU, per-Brand, per-Category, and per-(SKU, variant, size, defect_code) deterministic breakdowns
-    by_sku_map: dict[str, dict] = {}
-    variant_defect_map: dict[tuple[str, str, str, str], dict] = {}
-
-    def _ensure_sku_entry(code: str) -> dict:
-        info = sku_by_code.get(code) or {}
-        return by_sku_map.setdefault(
-            code,
-            {
-                "sku": code,
-                "sku_id": info.get("catalog_sku_id"),
-                "product_name": info.get("product_name"),
-                "brand": info.get("brand") or "Unassigned Brand",
-                "category_name": info.get("category_name") or "Uncategorized",
-                "order_keys": set(),
-                "eligible_orders": 0,
-                "has_cohort": False,
-                "defects": {},
-            },
-        )
-
-    for r in returns:
-        code = (r.sku or "UNKNOWN").upper()
-        entry = _ensure_sku_entry(code)
-        entry["order_keys"].add(r.order_id or str(r.id))
-        if r.defect_code:
-            entry["defects"][r.defect_code] = entry["defects"].get(r.defect_code, 0) + 1
-        vd_key = (code, r.variant or "—", r.size or "—", r.defect_code or "unspecified")
-        vd_row = variant_defect_map.setdefault(
-            vd_key,
-            {
-                "sku": code,
-                "product_name": entry["product_name"],
-                "brand": entry["brand"],
-                "variant": r.variant,
-                "size": r.size,
-                "defect_code": r.defect_code or "unspecified",
-                "return_count": 0,
-                "inferred_count": 0,
-            },
-        )
-        vd_row["return_count"] += 1
-        if r.defect_source == "inferred_nlp":
-            vd_row["inferred_count"] += 1
-
-    for ch in new_cohorts:
-        code = _sku_code_for_new_cohort(ch)
-        if not code:
-            continue
-        entry = _ensure_sku_entry(code)
-        entry["has_cohort"] = True
-        entry["eligible_orders"] += int(ch.eligible_orders)
-
-    for ch in legacy_cohorts:
-        if not ch.sku:
-            continue
-        code = ch.sku.upper()
-        entry = _ensure_sku_entry(code)
-        if ch.eligible_orders is not None:
-            entry["has_cohort"] = True
-            entry["eligible_orders"] += int(ch.eligible_orders)
-
-    by_sku = []
-    by_brand_acc: dict[str, dict] = {}
-    by_cat_acc: dict[str, dict] = {}
-
-    for code, entry in sorted(by_sku_map.items()):
-        ret_cnt = len(entry["order_keys"])
-        elig = entry["eligible_orders"]
-        sku_rate = round(100.0 * ret_cnt / elig, 2) if (entry["has_cohort"] and elig > 0) else None
-        by_sku.append(
-            {
-                "sku": code,
-                "sku_id": entry["sku_id"],
-                "product_name": entry["product_name"],
-                "brand": entry["brand"],
-                "category_name": entry["category_name"],
-                "returned_orders": ret_cnt,
-                "eligible_orders": elig if entry["has_cohort"] else None,
-                "n": elig if entry["has_cohort"] else 0,
-                "return_rate": sku_rate,
-                "return_rate_pct": sku_rate,
-                "return_rate_status": "ok" if sku_rate is not None else "Unavailable",
-                "return_rate_note": None if sku_rate is not None else "Unavailable — add order cohort",
-                "defects": entry["defects"],
-            }
-        )
-        for acc_map, key_name, key_val in (
-            (by_brand_acc, "brand", entry["brand"]),
-            (by_cat_acc, "category_name", entry["category_name"]),
-        ):
-            b = acc_map.setdefault(
-                key_val,
-                {key_name: key_val, "returned_orders": 0, "eligible_orders": 0, "has_cohort": False},
-            )
-            b["returned_orders"] += ret_cnt
-            if entry["has_cohort"]:
-                b["has_cohort"] = True
-                b["eligible_orders"] += elig
-
-    def _finalize_group(acc_map: dict[str, dict], key_name: str) -> list[dict]:
-        rows_out = []
-        for k, b in sorted(acc_map.items()):
-            r_pct = (
-                round(100.0 * b["returned_orders"] / b["eligible_orders"], 2)
-                if (b["has_cohort"] and b["eligible_orders"] > 0)
-                else None
-            )
-            rows_out.append(
-                {
-                    key_name: k,
-                    "returned_orders": b["returned_orders"],
-                    "eligible_orders": b["eligible_orders"] if b["has_cohort"] else None,
-                    "n": b["eligible_orders"] if b["has_cohort"] else 0,
-                    "return_rate": r_pct,
-                    "return_rate_pct": r_pct,
-                    "return_rate_status": "ok" if r_pct is not None else "Unavailable",
-                }
-            )
-        return rows_out
-
-    owned_feedback = db.scalar(
-        select(func.count()).select_from(FeedbackItem).where(
-            FeedbackItem.workspace_id == workspace_id,
-            FeedbackItem.project_id == project_id,
-            FeedbackItem.dataset_type == "owned",
-            FeedbackItem.status == "accepted",
-        )
-    )
-    return {
-        "sku": norm_sku,
-        "brand": brand,
-        "category_name": category_name,
-        "returned_orders": returned_orders,
-        "eligible_orders": eligible_orders if eligible_values else None,
-        "n": eligible_orders if eligible_values else 0,
-        "return_rate": rate,
-        "return_rate_pct": rate,
-        "return_rate_status": status,
-        "return_rate_note": None if rate is not None else "Unavailable — add order cohort",
-        "owned_feedback_total": int(owned_feedback or 0),
-        "by_sku": by_sku,
-        "by_brand": _finalize_group(by_brand_acc, "brand"),
-        "by_category": _finalize_group(by_cat_acc, "category_name"),
-        "by_variant_defect": sorted(variant_defect_map.values(), key=lambda x: (-x["return_count"], x["sku"])),
-        "formula": "100.0 * distinct_returned_orders / eligible_orders",
-    }
-
-
-def list_qa_tasks(db: Session, workspace_id: UUID, project_id: UUID, sku: str | None = None) -> list[dict]:
-    stmt = (
-        select(QaTask)
-        .where(
-            QaTask.workspace_id == workspace_id,
-            QaTask.project_id == project_id,
-        )
-        .order_by(QaTask.created_at.desc())
-    )
-    norm_sku = normalize_sku(sku)
-    if norm_sku:
-        stmt = stmt.where(func.upper(QaTask.sku) == norm_sku)
-    rows = list(db.scalars(stmt))
-    _, sku_by_code = build_sku_lookup(db, workspace_id, project_id)
-    return [
-        {
-            "id": str(row.id),
-            "sku": row.sku,
-            "sku_id": str(row.catalog_sku_id) if row.catalog_sku_id else None,
-            "product_name": (sku_by_code.get(row.sku.upper()) or {}).get("product_name"),
-            "brand": (sku_by_code.get(row.sku.upper()) or {}).get("brand"),
-            "category_name": (sku_by_code.get(row.sku.upper()) or {}).get("category_name") or "Uncategorized",
-            "defect_code": row.defect_code,
-            "title": row.title,
-            "description": row.description,
-            "severity": row.severity or "medium",
-            "status": row.status,
-            "return_rate_pct": float(row.return_rate_pct) if row.return_rate_pct is not None else None,
-            "evidence_feedback_ids": [str(fid) for fid in (row.evidence_feedback_ids or [])],
-            "linked_feedback_ids": list(row.linked_feedback_ids or [str(fid) for fid in (row.evidence_feedback_ids or [])]),
-            "linked_return_ids": list(row.linked_return_ids or []),
-            "evidence_quotes": row.evidence_quotes or [],
-            "created_by": str(row.created_by) if row.created_by else None,
-            "created_at": row.created_at.isoformat() if row.created_at else None,
-            "updated_at": row.updated_at.isoformat() if row.updated_at else None,
-            "resolved_at": row.resolved_at.isoformat() if row.resolved_at else None,
-        }
-        for row in rows
-    ]
-
-
-def create_qa_task(
-    db: Session,
-    *,
-    workspace_id: UUID,
-    project_id: UUID,
-    actor_id: UUID,
-    sku: str,
-    title: str,
-    defect_code: str | None = None,
-    description: str | None = None,
-    severity: str = "medium",
-    evidence_feedback_ids: list[UUID] | None = None,
-) -> dict:
-    norm_sku = normalize_sku(sku)
-    if not norm_sku:
-        raise ValueError("sku is required")
-    if severity not in {"low", "medium", "high", "critical"}:
-        raise ValueError("severity must be one of: low, medium, high, critical")
-    catalog_row = resolve_or_register_sku(db, workspace_id, project_id, sku=norm_sku)
-
-    # Current verified return rate for this SKU
-    sku_summary = return_rate_summary(db, workspace_id, project_id, sku=norm_sku)
-    current_rate = sku_summary.get("return_rate_pct")
-
-    # Auto-link return records for this SKU (+ defect if specified)
-    ret_stmt = select(ProductReturn).where(
-        ProductReturn.workspace_id == workspace_id,
-        ProductReturn.project_id == project_id,
-        func.upper(ProductReturn.sku) == norm_sku,
-    )
-    if defect_code:
-        ret_stmt = ret_stmt.where(ProductReturn.defect_code == defect_code)
-    matched_returns = list(db.scalars(ret_stmt.order_by(ProductReturn.created_at.desc()).limit(10)))
-    linked_return_ids = [str(r.id) for r in matched_returns]
-
-    fids = list(evidence_feedback_ids or [])
-    quotes: list[dict] = []
-    if fids:
+    if start:
+        returns = [r for r in returns if r.return_date is None or r.return_date >= start]
+    if end:
+        returns = [r for r in returns if r.return_date is None or r.return_date <= end]
+    return_ids = [r.id for r in returns]
+    items = []
+    if return_ids:
         items = list(
             db.scalars(
-                select(FeedbackItem).where(
-                    FeedbackItem.workspace_id == workspace_id,
-                    FeedbackItem.project_id == project_id,
-                    FeedbackItem.id.in_(fids),
+                select(ProductReturnItem).where(
+                    ProductReturnItem.workspace_id == workspace_id,
+                    ProductReturnItem.project_id == project_id,
+                    ProductReturnItem.return_id.in_(return_ids),
                 )
             )
         )
-        for it in items:
-            quotes.append({"feedback_id": str(it.id), "quote": it.redacted_original})
-    else:
-        # Gather from M:N feedback_product_links + return feedback_ids
-        candidate_fids = list(
-            db.scalars(
-                select(FeedbackProductLink.feedback_id)
-                .where(
-                    FeedbackProductLink.workspace_id == workspace_id,
-                    FeedbackProductLink.project_id == project_id,
-                    func.upper(FeedbackProductLink.sku_code) == norm_sku,
-                )
-                .limit(10)
+    sku_rows = {
+        row.id: row
+        for row in db.scalars(
+            select(ProductCatalogSku).where(
+                ProductCatalogSku.workspace_id == workspace_id,
+                ProductCatalogSku.project_id == project_id,
             )
         )
-        for r in matched_returns:
-            if r.feedback_id and r.feedback_id not in candidate_fids:
-                candidate_fids.append(r.feedback_id)
-        if candidate_fids:
-            sku_items = list(
-                db.scalars(
-                    select(FeedbackItem)
-                    .where(
-                        FeedbackItem.id.in_(candidate_fids),
-                        FeedbackItem.dataset_type == "owned",
-                    )
-                    .order_by(FeedbackItem.created_at.desc())
-                    .limit(5)
-                )
-            )
-        else:
-            sku_items = list(
-                db.scalars(
-                    select(FeedbackItem)
-                    .where(
-                        FeedbackItem.workspace_id == workspace_id,
-                        FeedbackItem.project_id == project_id,
-                        FeedbackItem.dataset_type == "owned",
-                        func.upper(FeedbackItem.product_sku) == norm_sku,
-                    )
-                    .order_by(FeedbackItem.created_at.desc())
-                    .limit(5)
-                )
-            )
-        fids = [it.id for it in sku_items]
-        quotes = [{"feedback_id": str(it.id), "quote": it.redacted_original} for it in sku_items]
-        # Also include redacted return comments if no feedback quotes yet
-        if not quotes:
-            for r in matched_returns[:5]:
-                if r.comment_redacted:
-                    quotes.append({"feedback_id": str(r.feedback_id or r.id), "quote": r.comment_redacted})
-
-    row = QaTask(
-        workspace_id=workspace_id,
-        project_id=project_id,
-        sku=norm_sku,
-        catalog_sku_id=catalog_row.id if catalog_row else None,
-        defect_code=_norm(defect_code),
-        title=title.strip(),
-        description=_norm(description),
-        severity=severity,
-        status="open",
-        return_rate_pct=current_rate,
-        evidence_feedback_ids=fids,
-        linked_feedback_ids=[str(fid) for fid in fids],
-        linked_return_ids=linked_return_ids,
-        evidence_quotes=quotes,
-        created_by=actor_id,
-    )
-    db.add(row)
-    db.flush()
-    return {
-        "id": str(row.id),
-        "sku": row.sku,
-        "sku_id": str(catalog_row.id) if catalog_row else None,
-        "product_name": catalog_row.product_name if catalog_row else None,
-        "brand": (catalog_row.brand or catalog_row.company_name) if catalog_row else None,
-        "category_name": catalog_row.category_name if catalog_row else "Uncategorized",
-        "defect_code": row.defect_code,
-        "title": row.title,
-        "description": row.description,
-        "severity": row.severity,
-        "status": row.status,
-        "return_rate_pct": current_rate,
-        "evidence_feedback_ids": [str(fid) for fid in fids],
-        "linked_feedback_ids": [str(fid) for fid in fids],
-        "linked_return_ids": linked_return_ids,
-        "evidence_quotes": quotes,
-        "created_by": str(actor_id),
-        "created_at": row.created_at.isoformat() if row.created_at else None,
-        "resolved_at": None,
     }
-
-
-def update_qa_task_status(
-    db: Session,
-    *,
-    workspace_id: UUID,
-    project_id: UUID,
-    task_id: UUID,
-    status: str | None = None,
-    severity: str | None = None,
-    title: str | None = None,
-    description: str | None = None,
-) -> dict:
-    row = db.get(QaTask, task_id)
-    if row is None or row.workspace_id != workspace_id or row.project_id != project_id:
-        raise KeyError("QA task not found")
-    if status is not None:
-        if status not in {"open", "in_progress", "resolved"}:
-            raise ValueError("status must be one of: open, in_progress, resolved")
-        row.status = status
-        row.resolved_at = datetime.now(timezone.utc) if status == "resolved" else None
-    if severity is not None:
-        if severity not in {"low", "medium", "high", "critical"}:
-            raise ValueError("severity must be one of: low, medium, high, critical")
-        row.severity = severity
-    if title is not None and title.strip():
-        row.title = title.strip()
-    if description is not None:
-        row.description = description.strip() or None
-    row.updated_at = datetime.now(timezone.utc)
-    db.flush()
-    return {
-        "id": str(row.id),
-        "sku": row.sku,
-        "defect_code": row.defect_code,
-        "title": row.title,
-        "description": row.description,
-        "severity": row.severity,
-        "status": row.status,
-        "return_rate_pct": float(row.return_rate_pct) if row.return_rate_pct is not None else None,
-        "evidence_feedback_ids": [str(fid) for fid in (row.evidence_feedback_ids or [])],
-        "linked_feedback_ids": list(row.linked_feedback_ids or []),
-        "linked_return_ids": list(row.linked_return_ids or []),
-        "evidence_quotes": row.evidence_quotes or [],
-        "updated_at": row.updated_at.isoformat() if row.updated_at else None,
-        "resolved_at": row.resolved_at.isoformat() if row.resolved_at else None,
-    }
-
-
-def import_competitor_reviews(
-    db: Session,
-    *,
-    workspace_id: UUID,
-    project_id: UUID,
-    actor_id: UUID,
-    rows: list[dict],
-    name: str,
-    competitor_name: str | None = None,
-    license_note: str | None = None,
-    file_meta: LocalFileMeta | None = None,
-) -> dict:
-    comp_brand = (competitor_name or name or "competitor").strip()
-    source = get_or_create_source(
-        db,
-        workspace_id=workspace_id,
-        project_id=project_id,
-        source_type="json" if (not file_meta or file_meta.file_name.endswith(".json")) else "csv",
-        source_id=None,
-        display_name=name,
-        dataset_type="competitor",
-        file_meta=file_meta,
-    )
-    result = ingest_canonical_records(
-        db,
-        workspace_id=workspace_id,
-        project_id=project_id,
-        actor_id=actor_id,
-        source=source,
-        rows=rows,
-        dataset_type="competitor",
-        competitor_name=comp_brand,
-    )
-    db.add(
-        CompetitorDataset(
-            workspace_id=workspace_id,
-            project_id=project_id,
-            source_id=source.id,
-            name=name,
-            permission_scope="all_users",
-            license_note=license_note,
-        )
-    )
-    db.flush()
-    item_ids = [UUID(str(row["id"])) for row in result.get("items") or []]
-    if item_ids:
-        analyze_items(db, workspace_id, project_id, item_ids)
-    result["dataset_type"] = "competitor"
-    result["name"] = name
-    result["competitor_name"] = comp_brand
-    return result
-
-
-def _sentiment_and_theme_dist(
-    db: Session,
-    workspace_id: UUID,
-    items: list[FeedbackItem],
-) -> tuple[dict[str, int], dict[str, int]]:
-    sent = {"positive": 0, "negative": 0, "neutral": 0, "mixed": 0}
-    themes: dict[str, int] = {}
-    if not items:
-        return sent, themes
-    for it in items:
-        pol = (it.overall_sentiment or "neutral").lower()
-        sent[pol if pol in sent else "neutral"] += 1
-    item_ids = [it.id for it in items]
-    seen_pairs: set[tuple[UUID, str]] = set()
-    for lbl in db.scalars(
-        select(AspectLabel).where(
-            AspectLabel.workspace_id == workspace_id,
-            AspectLabel.feedback_id.in_(item_ids),
-        )
-    ):
-        pair = (lbl.feedback_id, lbl.theme_id)
-        if pair not in seen_pairs:
-            seen_pairs.add(pair)
-            themes[lbl.theme_id] = themes.get(lbl.theme_id, 0) + 1
-    return sent, themes
-
-
-def compare_owned_and_competitor(
-    db: Session,
-    workspace_id: UUID,
-    project_id: UUID,
-    *,
-    window_start: datetime | None = None,
-    window_end: datetime | None = None,
-    competitor_name: str | None = None,
-    category_id: UUID | None = None,
-    category_name: str | None = None,
-    channel: str | None = None,
-) -> dict:
-    sku_by_id, sku_by_code = build_sku_lookup(db, workspace_id, project_id)
-    items = list(
-        db.scalars(
-            select(FeedbackItem).where(
-                FeedbackItem.workspace_id == workspace_id,
-                FeedbackItem.project_id == project_id,
-                FeedbackItem.status == "accepted",
-            )
-        )
-    )
-    links_by_fb: dict[UUID, list[FeedbackProductLink]] = {}
+    inspections = []
     if items:
-        for lnk in db.scalars(
-            select(FeedbackProductLink).where(
-                FeedbackProductLink.workspace_id == workspace_id,
-                FeedbackProductLink.feedback_id.in_([i.id for i in items]),
+        inspections = list(
+            db.scalars(
+                select(QaInspection).where(
+                    QaInspection.workspace_id == workspace_id,
+                    QaInspection.return_item_id.in_([i.id for i in items]),
+                )
             )
-        ):
-            links_by_fb.setdefault(lnk.feedback_id, []).append(lnk)
-
-    if window_start:
-        items = [it for it in items if (it.observed_at or it.created_at) is None or (it.observed_at or it.created_at) >= window_start]
-    if window_end:
-        items = [it for it in items if (it.observed_at or it.created_at) is None or (it.observed_at or it.created_at) <= window_end]
-    if channel:
-        ch_low = channel.strip().lower()
-        items = [it for it in items if str((it.metadata_json or {}).get("channel") or "").lower() == ch_low]
-
-    if category_id is not None or (category_name and category_name.strip()):
-        target_cat_id = str(category_id) if category_id else None
-        target_cat_name = (category_name or "").strip().lower()
-
-        def _matches_cat(it: FeedbackItem) -> bool:
-            # Check M:N links, catalog_sku_id, or metadata category_name
-            for lnk in links_by_fb.get(it.id, []):
-                if lnk.sku_id and lnk.sku_id in sku_by_id:
-                    info = sku_by_id[lnk.sku_id]
-                    if target_cat_id and info.get("category_id") == target_cat_id:
-                        return True
-                    if target_cat_name and (info.get("category_name") or "").lower() == target_cat_name:
-                        return True
-            if it.catalog_sku_id and it.catalog_sku_id in sku_by_id:
-                info = sku_by_id[it.catalog_sku_id]
-                if target_cat_id and info.get("category_id") == target_cat_id:
-                    return True
-                if target_cat_name and (info.get("category_name") or "").lower() == target_cat_name:
-                    return True
-            meta_cat = str((it.metadata_json or {}).get("category_name") or "").strip().lower()
-            if target_cat_name and meta_cat == target_cat_name:
-                return True
-            if target_cat_id:
-                # Match by category row name when metadata only has category_name
-                from app.models import ProductCategory
-
-                cat_obj = db.get(ProductCategory, category_id)
-                if cat_obj and meta_cat == cat_obj.name.lower():
-                    return True
-            return False
-
-        items = [it for it in items if _matches_cat(it)]
-
-    owned = [it for it in items if it.dataset_type == "owned"]
-    competitor = [it for it in items if it.dataset_type == "competitor"]
-    if competitor_name:
-        target_comp = competitor_name.strip().lower()
-        competitor = [it for it in competitor if (it.competitor_name or "").strip().lower() == target_comp]
-
-    owned_sent, owned_themes = _sentiment_and_theme_dist(db, workspace_id, owned)
-    comp_sent, comp_themes = _sentiment_and_theme_dist(db, workspace_id, competitor)
-
-    # Breakdown by competitor_name
-    by_comp_name: dict[str, list[FeedbackItem]] = {}
-    for it in competitor:
-        by_comp_name.setdefault(it.competitor_name or "Unnamed Competitor", []).append(it)
-    competitors_by_name = []
-    for cname, citems in sorted(by_comp_name.items()):
-        cs, ct = _sentiment_and_theme_dist(db, workspace_id, citems)
-        competitors_by_name.append(
-            {
-                "competitor_name": cname,
-                "n_competitor": len(citems),
-                "sentiment_split": cs,
-                "theme_distribution": ct,
-                "competitor_return_rate": None,
-            }
         )
+    latest_insp = {}
+    for insp in inspections:
+        prev = latest_insp.get(insp.return_item_id)
+        if prev is None or (insp.created_at or datetime.min.replace(tzinfo=timezone.utc)) >= (
+            prev.created_at or datetime.min.replace(tzinfo=timezone.utc)
+        ):
+            latest_insp[insp.return_item_id] = insp
 
-    resolved_cat_name = category_name
-    if not resolved_cat_name and category_id is not None:
-        from app.models import ProductCategory
+    filtered_items = []
+    for item in items:
+        sku_row = sku_rows.get(item.sku_id) if item.sku_id else None
+        if brand and (not sku_row or (sku_row.brand or "").lower() != brand.lower()):
+            continue
+        if category_name and (not sku_row or (sku_row.category_name or "").lower() != category_name.lower()):
+            continue
+        if sku and (item.sku_code or "").upper() != sku.upper():
+            continue
+        if reason and item.return_reason_code != reason:
+            continue
+        if defect_type and item.defect_code != defect_type and item.qa_confirmed_defect_code != defect_type:
+            continue
+        insp = latest_insp.get(item.id)
+        if qa_status and (insp is None or insp.inspection_status != qa_status):
+            continue
+        filtered_items.append(item)
 
-        cat_obj = db.get(ProductCategory, category_id)
-        if cat_obj is not None:
-            resolved_cat_name = cat_obj.name
+    filtered_return_ids = {item.return_id for item in filtered_items}
+    by_reason: dict[str, int] = {}
+    by_sku: dict[str, int] = {}
+    by_category: dict[str, int] = {}
+    by_brand: dict[str, int] = {}
+    by_variant: dict[str, int] = {}
+    by_size: dict[str, int] = {}
+    by_defect: dict[str, int] = {}
+    by_qa_defect: dict[str, int] = {}
+    by_disposition: dict[str, int] = {}
+    qa_pending = 0
+    qa_completed = 0
+    qa_in_progress = 0
+    units = 0
+    trend: dict[str, int] = {}
+    returns_by_id = {r.id: r for r in returns}
 
-    owned_summary = return_rate_summary(
-        db,
-        workspace_id,
-        project_id,
-        category_name=resolved_cat_name,
-        window_start=window_start,
-        window_end=window_end,
-    )
-    sample_notes = []
-    if len(owned) < 10:
-        sample_notes.append(f"Small owned sample (n_owned={len(owned)}): interpret percentages cautiously.")
-    if len(competitor) < 10:
-        sample_notes.append(f"Small competitor sample (n_competitor={len(competitor)}): interpret percentages cautiously.")
+    for item in filtered_items:
+        units += item.quantity
+        by_reason[item.return_reason_code or "unknown"] = by_reason.get(item.return_reason_code or "unknown", 0) + 1
+        by_sku[item.sku_code or "unmapped"] = by_sku.get(item.sku_code or "unmapped", 0) + item.quantity
+        sku_row = sku_rows.get(item.sku_id) if item.sku_id else None
+        cat = (sku_row.category_name if sku_row else None) or "Unmapped"
+        brand_name = (sku_row.brand if sku_row else None) or "Unknown"
+        by_category[cat] = by_category.get(cat, 0) + item.quantity
+        by_brand[brand_name] = by_brand.get(brand_name, 0) + item.quantity
+        if item.variant:
+            by_variant[item.variant] = by_variant.get(item.variant, 0) + item.quantity
+        if item.size:
+            by_size[item.size] = by_size.get(item.size, 0) + item.quantity
+        if item.defect_code:
+            by_defect[item.defect_code] = by_defect.get(item.defect_code, 0) + 1
+        if item.qa_confirmed_defect_code:
+            by_qa_defect[item.qa_confirmed_defect_code] = by_qa_defect.get(item.qa_confirmed_defect_code, 0) + 1
+        insp = latest_insp.get(item.id)
+        if insp:
+            if insp.inspection_status == "pending":
+                qa_pending += 1
+            elif insp.inspection_status == "in_progress":
+                qa_in_progress += 1
+            elif insp.inspection_status == "completed":
+                qa_completed += 1
+            if insp.disposition:
+                by_disposition[insp.disposition] = by_disposition.get(insp.disposition, 0) + 1
+        ret = returns_by_id.get(item.return_id)
+        day = (ret.return_date or ret.created_at)
+        if day:
+            key = day.date().isoformat()
+            trend[key] = trend.get(key, 0) + 1
 
+    top_reason = max(by_reason.items(), key=lambda kv: kv[1])[0] if by_reason else None
     return {
-        "window_start": window_start.isoformat() if window_start else None,
-        "window_end": window_end.isoformat() if window_end else None,
+        "total_returns": len(filtered_return_ids),
+        "total_returned_units": units,
+        "most_common_return_reason": top_reason,
+        "qa_confirmed_defects": sum(by_qa_defect.values()),
+        "pending_inspections": qa_pending + qa_in_progress,
+        "return_reasons": by_reason,
+        "by_sku": by_sku,
+        "by_category": by_category,
+        "by_brand": by_brand,
+        "by_variant": by_variant,
+        "by_size": by_size,
+        "reported_defects": by_defect,
+        "qa_confirmed_defect_breakdown": by_qa_defect,
+        "qa_status": {"pending": qa_pending, "in_progress": qa_in_progress, "completed": qa_completed},
+        "dispositions": by_disposition,
+        "trend": [{"date": day, "return_count": count} for day, count in sorted(trend.items())],
+        "return_rate": None,
+        "return_rate_note": "Return counts are not return rates. A return rate needs a shipped-unit or sales denominator.",
         "filters": {
-            "competitor_name": competitor_name,
-            "category_id": str(category_id) if category_id else None,
+            "brand": brand,
             "category_name": category_name,
-            "channel": channel,
+            "sku": sku,
+            "reason": reason,
+            "qa_status": qa_status,
+            "defect_type": defect_type,
+            "start": start.isoformat() if start else None,
+            "end": end.isoformat() if end else None,
         },
-        "n_owned": len(owned),
-        "n_competitor": len(competitor),
-        "small_sample_notes": sample_notes,
-        "owned": {
-            "feedback_count": len(owned),
-            "n_feedback": len(owned),
-            "sentiment_split": owned_sent,
-            "theme_distribution": owned_themes,
-            "returned_orders": owned_summary["returned_orders"],
-            "eligible_orders": owned_summary["eligible_orders"],
-            "n": owned_summary["n"],
-            "return_rate": owned_summary["return_rate"],
-            "return_rate_status": owned_summary["return_rate_status"],
-        },
-        "competitor": {
-            "feedback_count": len(competitor),
-            "n_feedback": len(competitor),
-            "sentiment_split": comp_sent,
-            "theme_distribution": comp_themes,
-            "return_rate": None,
-            "competitor_return_rate": None,
-            "return_rate_status": "Unavailable",
-            "note": "Private competitor return/sales rates are not measured. Separate denominator n_competitor applies.",
-        },
-        "competitors_by_name": competitors_by_name,
     }

@@ -20,7 +20,7 @@ from uuid import UUID
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
-from app.features.returns.catalog import normalize_sku, resolve_or_register_sku
+from app.features.catalog.service import normalize_sku, resolve_or_register_sku
 from app.features.sentiment.clause_split import get_nlp, normalize_unicode_text
 from app.models import FeedbackItem, FeedbackProductLink, ProductCatalogSku
 
@@ -410,6 +410,29 @@ def resolve_products_on_ingest(
             )
             links.append(link)
 
+    # Explicit product/category labels from CSV/JSON still need a visible product link.
+    explicit_mention = (product_name or category_name or "").strip()
+    if explicit_mention and not explicit_skus:
+        already = any(
+            (lnk.raw_product_mention or "").strip().lower() == explicit_mention.lower()
+            or (lnk.sku_code or "").strip().lower() == explicit_mention.lower()
+            for lnk in links
+        )
+        if not already:
+            links.append(
+                upsert_product_link(
+                    db,
+                    workspace_id=item.workspace_id,
+                    project_id=item.project_id,
+                    feedback_id=item.id,
+                    sku_id=None,
+                    sku_code=None,
+                    raw_product_mention=explicit_mention,
+                    match_source=match_source,
+                    confidence=0.9,
+                )
+            )
+
     db.flush()
     return links
 
@@ -422,6 +445,28 @@ def merge_llm_mentioned_products(
     """Stage 3: Merge LLM-extracted mentioned_products into feedback_product_links."""
     if not mentioned_products:
         return []
+    if (item.dataset_type or "owned") == "competitor":
+        created: list[FeedbackProductLink] = []
+        for prod in mentioned_products:
+            if not isinstance(prod, dict):
+                continue
+            raw_name = str(prod.get("raw_name") or prod.get("name") or "").strip()
+            if raw_name and len(raw_name) >= 3:
+                created.append(
+                    upsert_product_link(
+                        db,
+                        workspace_id=item.workspace_id,
+                        project_id=item.project_id,
+                        feedback_id=item.id,
+                        sku_id=None,
+                        sku_code=None,
+                        raw_product_mention=raw_name,
+                        match_source="competitor_product",
+                        confidence=0.75,
+                    )
+                )
+        db.flush()
+        return created
     catalog_rows = list(
         db.scalars(
             select(ProductCatalogSku).where(
@@ -510,6 +555,17 @@ def bind_aspects_to_skus(
     labels: list[dict],
 ) -> list[dict]:
     """Attach `sku_id` and `product_ref` to product aspects so multi-product reviews never cross-pollute."""
+    if (item.dataset_type or "owned") == "competitor":
+        mention = None
+        for link in db.scalars(select(FeedbackProductLink).where(FeedbackProductLink.feedback_id == item.id)):
+            mention = link.raw_product_mention or mention
+        mention = mention or (item.metadata_json or {}).get("product_name") or (item.metadata_json or {}).get("competitor_product_name")
+        for lbl in labels:
+            lbl["sku_id"] = None
+            if mention and lbl.get("theme_id") not in SERVICE_THEMES and not lbl.get("product_ref"):
+                lbl["product_ref"] = mention
+        return labels
+
     links = list(
         db.scalars(
             select(FeedbackProductLink).where(FeedbackProductLink.feedback_id == item.id)

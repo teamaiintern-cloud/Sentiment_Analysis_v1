@@ -25,7 +25,7 @@ const PAGE_SIZE = 25;
 
 export function FeedbackPage() {
   const { filters } = useFilters();
-  const items = useApi<{ items: FeedbackItem[] }>("/v1/feedback/items");
+  const items = useApi<{ items: FeedbackItem[] }>("/v1/feedback/items?dataset_type=owned");
   const completeness = useApi<Completeness>("/v1/sentiment/pipeline/completeness");
   const sources = useApi<{ sources: SourceRow[] }>("/v1/feedback/sources");
   const themes = useApi<{ themes: ThemeMetric[] }>("/v1/sentiment/themes");
@@ -158,7 +158,6 @@ export function FeedbackPage() {
                       {item.dataset_type === "competitor" ? (
                         <DatasetChip value={item.dataset_type} competitorName={item.competitor_name} />
                       ) : null}
-                      {item.record_type === "return" ? <span className="chip review">Return</span> : null}
                       <OfferingChip value={item.offering_type} />
                       {links.length ? (
                         links.map((lnk) =>

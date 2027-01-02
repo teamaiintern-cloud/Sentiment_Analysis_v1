@@ -1,6 +1,6 @@
 # Database Schema (Dedicated Modules 13 & 14)
 
-The canonical, idempotent schema lives in [`backend/migrations/001_modules_13_14_schema.sql`](../backend/migrations/001_modules_13_14_schema.sql), [`backend/migrations/002_module_13_5_catalog_qa.sql`](../backend/migrations/002_module_13_5_catalog_qa.sql), and [`backend/migrations/003_module_13_5_intelligent_resolution.sql`](../backend/migrations/003_module_13_5_intelligent_resolution.sql). It creates **only** identity tables (`users`, `workspaces`, `projects`) and **Modules 13 & 14** tables with zero references to external modules. See [module-13-5-pipeline.md](module-13-5-pipeline.md) for the complete Module 13.5 ER diagram and resolution contracts.
+The canonical, idempotent schema lives in [`backend/migrations/001_modules_13_14_schema.sql`](../backend/migrations/001_modules_13_14_schema.sql), [`backend/migrations/002_module_13_5_catalog_qa.sql`](../backend/migrations/002_module_13_5_catalog_qa.sql), [`backend/migrations/003_module_13_5_intelligent_resolution.sql`](../backend/migrations/003_module_13_5_intelligent_resolution.sql), [`backend/migrations/004_drop_returns_qa.sql`](../backend/migrations/004_drop_returns_qa.sql), and [`backend/migrations/005_voice_whisper.sql`](../backend/migrations/005_voice_whisper.sql). It creates **only** identity tables (`users`, `workspaces`, `projects`) and **Modules 13 & 14** tables with zero references to external modules. See [module-13-5-pipeline.md](module-13-5-pipeline.md) for the complete Module 13.5 ER diagram and resolution contracts.
 
 All tenant tables are scoped by `workspace_id` and `project_id`. Row-level security uses workspace/project membership (`has_project_access`) with **no RBAC role predicates** (`is_privileged_compliance` and `has_competitor_access` were removed).
 
@@ -12,12 +12,12 @@ All tenant tables are scoped by `workspace_id` and `project_id`. Row-level secur
 | `workspaces` | Tenant workspace | `id`, `owner_id`, `name` |
 | `projects` | Tenant project | `id`, `workspace_id`, `owner_id`, `name` |
 
-## Module 13 — Ingestion, Privacy, Translation & Returns
+## Module 13 — Ingestion, Privacy, Translation, Catalog & Competitors
 
 | Table | Purpose | Key Columns |
 |---|---|---|
 | `feedback_sources` | Import & text sources + local file metadata | `id`, `type` (`text`/`csv`/`json`/`mcp`/`oauth`/`internal`), `dataset_type` (`owned`/`competitor`), `display_name`, `file_name`, `file_size`, `file_path`, `row_counts` (JSONB), `status` (`active`/`revoked`) |
-| `feedback_items` | Redacted feedback + 3-axis classification + overall sentiment | `id`, unique `(source_id, external_id)`, `dataset_type` (`owned`/`competitor`), `offering_type` (`physical_product`/`service`/`mixed`/`general_brand`), `record_type` (`feedback`/`return`), `competitor_name`, `product_sku`, `catalog_sku_id`, `redacted_original`, `lang`, `analysis_status` (`COMPLETED`/`FAILED`), `overall_sentiment`, `overall_confidence`, `analysis_tier` (`LOCAL`/`LLM_API`), `metadata_json` |
+| `feedback_items` | Redacted feedback + 3-axis classification + overall sentiment | `id`, unique `(source_id, external_id)`, `dataset_type` (`owned`/`competitor`), `offering_type` (`physical_product`/`service`/`mixed`/`general_brand`), `record_type` (defaults to `feedback`), `competitor_name`, `product_sku`, `catalog_sku_id`, `redacted_original`, `lang`, `analysis_status` (`COMPLETED`/`FAILED`), `overall_sentiment`, `overall_confidence`, `analysis_tier` (`LOCAL`/`LLM_API`), `metadata_json` |
 | `import_errors` | Quarantined malformed rows | `id`, `source_id`, `row_number`, `error_code`, PII-safe `error_reason` |
 | `feedback_translations` | Non-English translations only | PK `(workspace_id, feedback_id, target_lang)`, `translated_text`, `provider`, `detected_lang` (never created for English `en` rows) |
 | `feedback_translation_cache` | Deduplicated translation cache | `(workspace_id, text_hash, source_lang, target_lang, provider)` |
@@ -29,11 +29,11 @@ All tenant tables are scoped by `workspace_id` and `project_id`. Row-level secur
 | `product_categories` | Physical & service offering categories | `id`, `name`, `slug`, `offering_type` (`physical_product`/`service`), `description` |
 | `product_catalog_skus` | Multi-brand owned SKU catalog & search aliases | `id`, `sku`, `company_name`, `brand`, `product_name`, `category_id`, `aliases` (JSONB), `variant`, `size`, `defect_codes`, `active` |
 | `feedback_product_links` | M:N feedback-to-SKU & unmapped product links | `id`, `feedback_id`, `sku_id` (nullable), `raw_product_mention`, `sku_code`, `match_source`, `confidence`, partial unique `(feedback_id, sku_id) WHERE sku_id IS NOT NULL` |
-| `product_order_cohorts` | Deterministic SKU order denominator windows | `id`, `sku_id`, `cohort_start`, `cohort_end`, `channel`, `eligible_orders >= 0`, unique `(workspace_id, project_id, sku_id, cohort_start, cohort_end, channel)` |
-| `eligible_order_cohorts` | Legacy return-rate denominator (backwards-compatible) | `sku`, `eligible_orders`, `window_start`, `window_end` |
-| `product_returns` | Owned returns only (`dataset_type='owned'`) | `sku`, `catalog_sku_id`, `order_id`, `variant`, `size`, `defect_code`, `defect_source` (`explicit`/`inferred_nlp`), `cohort_id`, `feedback_id`, `comment_redacted`, unique `(workspace_id, project_id, order_id, catalog_sku_id)` |
-| `qa_tasks` | Traceable QA follow-up tasks | `id`, `sku`, `catalog_sku_id`, `defect_code`, `severity`, `status`, `return_rate_pct`, `linked_return_ids`, `linked_feedback_ids`, `evidence_quotes`, `resolved_at` |
 | `competitor_datasets` | Isolated competitor import metadata | `source_id`, `name` |
+| `voice_recordings` | Uploaded audio metadata for Whisper transcription | `id`, `consent_granted`, `permission_granted`, `object_key`, `mime_type`, `status` |
+| `voice_transcripts` | Redacted Whisper segments only | PK `(workspace_id, recording_id, seg_idx)`, `redacted_text`, `english_text`, `provider`, `model`, `status` |
+
+Returns & QA tables (`product_returns`, `qa_tasks`, `product_order_cohorts`, `eligible_order_cohorts`) were dropped by [`backend/migrations/004_drop_returns_qa.sql`](../backend/migrations/004_drop_returns_qa.sql). Competitor isolation tables are unchanged.
 
 ## Module 14 — Hybrid Sentiment, Insights & Curation
 

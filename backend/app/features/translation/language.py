@@ -53,10 +53,37 @@ FOREIGN_STOPWORDS = {
 }
 
 
+LANGUAGE_NAME_TO_CODE = {
+    "english": "en",
+    "spanish": "es",
+    "french": "fr",
+    "german": "de",
+    "urdu": "ur",
+    "arabic": "ar",
+    "hindi": "hi",
+    "chinese": "zh",
+}
+
+
 @dataclass
 class LanguageGuess:
     lang: str
     confidence: float
+
+
+def normalize_language_code(raw: str | None) -> str | None:
+    if not raw:
+        return None
+    value = str(raw).strip().lower()
+    if not value:
+        return None
+    if value in LANGUAGE_NAME_TO_CODE:
+        return LANGUAGE_NAME_TO_CODE[value]
+    if value == "ur-latn":
+        return value
+    if "-" in value:
+        return value.split("-")[0]
+    return value
 
 
 def _is_roman_urdu(tokens: list[str]) -> bool:

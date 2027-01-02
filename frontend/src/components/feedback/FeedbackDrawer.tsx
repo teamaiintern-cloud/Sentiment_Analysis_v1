@@ -269,7 +269,6 @@ export function FeedbackDrawer({
           <TierChip value={finalTier} />
           <DatasetChip value={item.dataset_type} competitorName={item.competitor_name} />
           <OfferingChip value={item.offering_type} />
-          {item.record_type === "return" ? <span className="chip review">Return Record</span> : null}
           <LangChip lang={item.detected_language || item.lang} translated={item.was_translated} />
           {llmError ? <span className="chip warn-badge">LLM Fallback Warning</span> : null}
         </div>

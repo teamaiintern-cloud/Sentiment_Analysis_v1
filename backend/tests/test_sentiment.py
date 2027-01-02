@@ -178,6 +178,30 @@ def test_jacket_comment_gets_positive_quality_label(client):
     assert stored[0]["polarity"] == "positive"
 
 
+def test_informational_call_clauses_are_neutral_and_complaint_is_negative():
+    from app.features.sentiment.local_nlp import score_polarity
+
+    assert score_polarity("I am [PERSON_1] and I'm calling about order number 123456")[0] == "neutral"
+    assert score_polarity("I want to know what you're going to do about this")[0] == "neutral"
+    text = (
+        "I am extremely dissatisfied with my recent order. "
+        "I am [PERSON_1] and I'm calling about [ORDER_ID_1]. "
+        "The FR40401 refrigerator arrived yesterday and it's damaged. "
+        "There's a huge dent on the side and it's not cooling properly. "
+        "I want to know what you're going to do about this. "
+        "I demand the replacement and I want it delivered as soon as possible. "
+        "I've been without a working refrigerator for two days now."
+    )
+    labels, clauses = classify_text_local(text, _taxonomy())
+    polarities = {row["quote_text"]: row["polarity"] for row in labels}
+    assert all(polarity != "positive" for polarity in polarities.values())
+    assert any("without a working refrigerator" in quote for quote in polarities)
+    from app.features.sentiment.local_nlp import compute_overall_sentiment
+
+    overall, _ = compute_overall_sentiment(labels, text, clauses)
+    assert overall == "negative"
+
+
 def test_negation_and_delay_are_not_positive(client):
     chunks = split_clauses("not good, arrived late")
     assert len(chunks) == 2
@@ -272,6 +296,7 @@ def test_competitor_rows_excluded_from_owned_batch_by_default(client, db, tenant
         source_id=source.id,
         external_id="comp-1",
         dataset_type="competitor",
+        competitor_name="rival",
         redacted_original="Fast delivery but the zip broke",
         lang="en",
         status="accepted",

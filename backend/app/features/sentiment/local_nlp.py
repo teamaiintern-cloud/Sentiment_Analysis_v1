@@ -90,9 +90,11 @@ NEGATIVE_DOMAIN_PHRASE_RE = re.compile(
     r"fell\s+apart|falling\s+apart|came\s+apart|ripped|torn|stained|scratched|dented|"
     r"defective|faulty|unacceptable|scam|rip[\s\-]?off|waste\s+of\s+money|"
     r"never\s+arrived|not\s+arrived|still\s+waiting|missing\s+item|wrong\s+(?:item|size|color|order)|"
-    r"disappointed|disappointing|regret\s+buying|"
+    r"disappointed|disappointing|dissatisfied|regret\s+buying|"
     r"never\s+buying|would\s+not\s+recommend|won't\s+recommend|not\s+recommend|"
-    r"need\s+(?:my\s+)?refund|want\s+(?:a\s+)?refund|app\s+crashed|crashed\s+during"
+    r"need\s+(?:my\s+)?refund|want\s+(?:a\s+)?refund|app\s+crashed|crashed\s+during|"
+    r"not\s+cooling|isn't\s+cooling|not\s+working|isn't\s+working|"
+    r"without\s+a\s+working|huge\s+dent|dented"
     r")\b",
     re.IGNORECASE,
 )
@@ -319,9 +321,29 @@ def infer_theme_id(chunk: str, taxonomy, polarity: str) -> str:
     return "other"
 
 
+def _scoring_text(chunk: str) -> str:
+    """Drop PII placeholders and identifier digits so incidental tokens cannot swing polarity."""
+    text = PLACEHOLDER_RE.sub(" ", normalize_unicode_text(chunk))
+    text = re.sub(
+        r"\b(?:order|ord|invoice|ticket|confirmation)\s*(?:number|no\.?|num\.?|id|#)?\s*[:#-]?\s*\d{4,}\b",
+        " ",
+        text,
+        flags=re.IGNORECASE,
+    )
+    return re.sub(r"\s+", " ", text).strip()
+
+
+def _has_strong_sentiment_token(text: str) -> bool:
+    for raw in re.findall(r"[A-Za-z']+", text or ""):
+        score = _ANALYZER.lexicon.get(raw.lower())
+        if score is not None and abs(float(score)) >= 1.0:
+            return True
+    return False
+
+
 def score_polarity(chunk: str) -> tuple[str, float]:
     """VADER polarity with Unicode normalization, domain negative phrases, and calibrated confidence."""
-    norm = normalize_unicode_text(chunk)
+    norm = _scoring_text(chunk)
     scores = _ANALYZER.polarity_scores(norm)
     compound = float(scores["compound"])
     has_neg_domain = bool(NEGATIVE_DOMAIN_PHRASE_RE.search(norm))
@@ -346,6 +368,11 @@ def score_polarity(chunk: str) -> tuple[str, float]:
     elif compound <= -0.05:
         polarity = "negative"
     else:
+        polarity = "neutral"
+    # Weak incidental positives such as "want" or "number" are not real praise.
+    if polarity == "positive" and compound < 0.20 and not _has_strong_sentiment_token(norm):
+        polarity = "neutral"
+    if polarity == "neutral":
         # Neutral is a real label. High certainty when both poles are quiet.
         if scores["pos"] < 0.15 and scores["neg"] < 0.15:
             return "neutral", 0.74

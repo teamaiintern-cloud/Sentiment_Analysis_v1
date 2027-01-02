@@ -66,7 +66,6 @@ export function ThemesPage() {
           {detail.cohort_kpis ? (
             <p className="muted">
               Owned volume {detail.cohort_kpis.owned_feedback_volume}
-              {" · "}return-linked {detail.cohort_kpis.owned_return_linked_count}
               {detail.cohort_kpis.negative_share == null ? "" : ` · negative share ${detail.cohort_kpis.negative_share}%`}
             </p>
           ) : null}

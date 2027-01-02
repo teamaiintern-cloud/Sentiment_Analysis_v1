@@ -57,9 +57,11 @@ class Settings(BaseSettings):
     gemini_api_key: str | None = Field(default=None, alias="GEMINI_API_KEY")
     gemini_model: str = Field(default="gemini-2.5-flash", alias="GEMINI_MODEL")
     translation_provider: str = Field(default="gemini", alias="TRANSLATION_PROVIDER")
-    transcription_provider: str = Field(default="gemini", alias="TRANSCRIPTION_PROVIDER")
+    transcription_provider: str = Field(default="groq", alias="TRANSCRIPTION_PROVIDER")
     llm_provider: str = Field(default="gemini", alias="LLM_PROVIDER")
     openai_api_key: str | None = Field(default=None, alias="OPENAI_API_KEY")
+    groq_api_key: str | None = Field(default=None, alias="GROQ_API_KEY")
+    whisper_model: str = Field(default="whisper-large-v3", alias="WHISPER_MODEL")
     insights_track_b: bool = Field(default=False, alias="INSIGHTS_TRACK_B")
     insights_cluster_algorithm: str = Field(default="agglomerative", alias="INSIGHTS_CLUSTER_ALGORITHM")
     uploads_dir: str = Field(
@@ -67,7 +69,7 @@ class Settings(BaseSettings):
         alias="UPLOADS_DIR",
     )
 
-    @field_validator("gemini_api_key", "openai_api_key", "pii_vault_key", mode="before")
+    @field_validator("gemini_api_key", "openai_api_key", "groq_api_key", "pii_vault_key", mode="before")
     @classmethod
     def _clean_secret(cls, value: str | None) -> str | None:
         cleaned = sanitize_secret(value)
@@ -120,4 +122,6 @@ class Settings(BaseSettings):
 
 @lru_cache
 def get_settings() -> Settings:
+    """Cached settings loaded from `.env`."""
     return Settings()
+

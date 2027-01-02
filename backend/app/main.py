@@ -16,9 +16,12 @@ from app.features.insights.router import (
     themes_router,
 )
 from app.features.pii_redaction.router import router as privacy_router
-from app.features.returns.router import catalog_router, returns_compat_router, router as returns_router
+from app.features.catalog.router import catalog_router
+from app.features.competitors.router import router as competitors_router
+from app.features.returns.router import router as returns_router
 from app.features.sentiment.router import router as sentiment_router
 from app.features.translation.router import router as translation_router
+from app.features.voice.router import router as voice_router
 
 configure_logging()
 logger = logging.getLogger(__name__)
@@ -51,7 +54,14 @@ app = FastAPI(
 )
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["http://127.0.0.1:5173", "http://localhost:5173"],
+    allow_origins=[
+        "http://127.0.0.1:5173",
+        "http://localhost:5173",
+        "http://127.0.0.1:5174",
+        "http://localhost:5174",
+        "http://127.0.0.1:5051",
+        "http://localhost:5051",
+    ],
     allow_credentials=True,
     allow_methods=["*"],
     allow_headers=["*"],
@@ -59,11 +69,12 @@ app.add_middleware(
 
 app.include_router(health_router)
 app.include_router(ingestion_router)
-app.include_router(returns_router)
 app.include_router(catalog_router)
-app.include_router(returns_compat_router)
+app.include_router(competitors_router)
+app.include_router(returns_router)
 app.include_router(privacy_router)
 app.include_router(translation_router)
+app.include_router(voice_router)
 app.include_router(sentiment_router)
 app.include_router(themes_router)
 app.include_router(sentiment_obs_router)

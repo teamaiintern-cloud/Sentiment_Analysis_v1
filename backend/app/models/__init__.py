@@ -1,9 +1,9 @@
 """SQLAlchemy ORM models for Modules 13 & 14 (dedicated Supabase PostgreSQL schema)."""
 
 import uuid
-from datetime import date, datetime
+from datetime import datetime
 
-from sqlalchemy import BigInteger, Boolean, Date, DateTime, ForeignKey, Integer, LargeBinary, Numeric, Text, text
+from sqlalchemy import BigInteger, Boolean, DateTime, ForeignKey, Integer, LargeBinary, Numeric, Text, text
 from sqlalchemy.dialects.postgresql import ARRAY, JSONB, UUID
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column
 
@@ -363,86 +363,6 @@ class FeedbackProductLink(Base):
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=text("now()"))
 
 
-class ProductOrderCohort(Base):
-    __tablename__ = "product_order_cohorts"
-
-    id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True, server_default=text("gen_random_uuid()"))
-    workspace_id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), nullable=False)
-    project_id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), nullable=False)
-    sku_id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), nullable=False)
-    cohort_start: Mapped[date] = mapped_column(Date, nullable=False)
-    cohort_end: Mapped[date] = mapped_column(Date, nullable=False)
-    channel: Mapped[str] = mapped_column(Text, nullable=False, default="all")
-    eligible_orders: Mapped[int] = mapped_column(Integer, nullable=False)
-    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=text("now()"))
-    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=text("now()"))
-
-
-class QaTask(Base):
-    __tablename__ = "qa_tasks"
-
-    id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True, server_default=text("gen_random_uuid()"))
-    workspace_id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), nullable=False)
-    project_id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), nullable=False)
-    sku: Mapped[str] = mapped_column(Text, nullable=False)
-    catalog_sku_id: Mapped[uuid.UUID | None] = mapped_column(UUID(as_uuid=True))
-    defect_code: Mapped[str | None] = mapped_column(Text)
-    title: Mapped[str] = mapped_column(Text, nullable=False)
-    description: Mapped[str | None] = mapped_column(Text)
-    severity: Mapped[str] = mapped_column(Text, nullable=False, default="medium")
-    status: Mapped[str] = mapped_column(Text, nullable=False, default="open")
-    return_rate_pct: Mapped[float | None] = mapped_column(Numeric(6, 2))
-    evidence_feedback_ids: Mapped[list[uuid.UUID]] = mapped_column(ARRAY(UUID(as_uuid=True)), nullable=False, default=list)
-    evidence_quotes: Mapped[list] = mapped_column(JSONB, nullable=False, default=list)
-    linked_return_ids: Mapped[list] = mapped_column(JSONB, nullable=False, default=list)
-    linked_feedback_ids: Mapped[list] = mapped_column(JSONB, nullable=False, default=list)
-    created_by: Mapped[uuid.UUID | None] = mapped_column(UUID(as_uuid=True))
-    resolved_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
-    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=text("now()"))
-    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=text("now()"))
-
-
-class EligibleOrderCohort(Base):
-    __tablename__ = "eligible_order_cohorts"
-
-    id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True, server_default=text("gen_random_uuid()"))
-    workspace_id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), nullable=False)
-    project_id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), nullable=False)
-    sku: Mapped[str | None] = mapped_column(Text)
-    variant: Mapped[str | None] = mapped_column(Text)
-    size: Mapped[str | None] = mapped_column(Text)
-    cohort_label: Mapped[str | None] = mapped_column(Text)
-    window_start: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
-    window_end: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
-    eligible_orders: Mapped[int | None] = mapped_column(Integer)
-    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=text("now()"))
-    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=text("now()"))
-
-
-class ProductReturn(Base):
-    __tablename__ = "product_returns"
-
-    id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True, server_default=text("gen_random_uuid()"))
-    workspace_id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), nullable=False)
-    project_id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), nullable=False)
-    catalog_sku_id: Mapped[uuid.UUID | None] = mapped_column(UUID(as_uuid=True))
-    sku: Mapped[str | None] = mapped_column(Text)
-    variant: Mapped[str | None] = mapped_column(Text)
-    size: Mapped[str | None] = mapped_column(Text)
-    defect_code: Mapped[str | None] = mapped_column(Text)
-    defect_source: Mapped[str] = mapped_column(Text, nullable=False, default="explicit")
-    order_id: Mapped[str | None] = mapped_column(Text)
-    returned_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
-    eligible_cohort_id: Mapped[uuid.UUID | None] = mapped_column(UUID(as_uuid=True))
-    cohort_id: Mapped[uuid.UUID | None] = mapped_column(UUID(as_uuid=True))
-    qa_task_id: Mapped[uuid.UUID | None] = mapped_column(UUID(as_uuid=True))
-    dataset_type: Mapped[str] = mapped_column(Text, nullable=False, default="owned")
-    feedback_id: Mapped[uuid.UUID | None] = mapped_column(UUID(as_uuid=True))
-    comment_redacted: Mapped[str | None] = mapped_column(Text)
-    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=text("now()"))
-    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=text("now()"))
-
-
 class CompetitorDataset(Base):
     __tablename__ = "competitor_datasets"
 
@@ -453,8 +373,117 @@ class CompetitorDataset(Base):
     name: Mapped[str] = mapped_column(Text, nullable=False)
     permission_scope: Mapped[str] = mapped_column(Text, nullable=False, default="all_users")
     license_note: Mapped[str | None] = mapped_column(Text)
+    competitor_name: Mapped[str | None] = mapped_column(Text)
+    source_platform: Mapped[str | None] = mapped_column(Text)
+    channel: Mapped[str | None] = mapped_column(Text)
+    category_name: Mapped[str | None] = mapped_column(Text)
+    collected_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    review_date_start: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    review_date_end: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    record_count: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    import_status: Mapped[str] = mapped_column(Text, nullable=False, default="imported")
+    source_metadata: Mapped[dict] = mapped_column(JSONB, nullable=False, default=dict)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=text("now()"))
     updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=text("now()"))
+
+
+class CompetitorProduct(Base):
+    __tablename__ = "competitor_products"
+
+    id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True, server_default=text("gen_random_uuid()"))
+    workspace_id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), nullable=False)
+    project_id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), nullable=False)
+    competitor_name: Mapped[str] = mapped_column(Text, nullable=False)
+    product_name: Mapped[str] = mapped_column(Text, nullable=False)
+    category_name: Mapped[str | None] = mapped_column(Text)
+    source_product_id: Mapped[str | None] = mapped_column(Text)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=text("now()"))
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=text("now()"))
+
+
+class ProductReturn(Base):
+    __tablename__ = "product_returns"
+
+    id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True, server_default=text("gen_random_uuid()"))
+    workspace_id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), nullable=False)
+    project_id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), nullable=False)
+    external_return_id: Mapped[str] = mapped_column(Text, nullable=False)
+    order_id: Mapped[str | None] = mapped_column(Text)
+    return_date: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    return_status: Mapped[str] = mapped_column(Text, nullable=False, default="received")
+    source: Mapped[str] = mapped_column(Text, nullable=False, default="csv")
+    source_metadata: Mapped[dict] = mapped_column(JSONB, nullable=False, default=dict)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=text("now()"))
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=text("now()"))
+
+
+class ProductReturnItem(Base):
+    __tablename__ = "product_return_items"
+
+    id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True, server_default=text("gen_random_uuid()"))
+    workspace_id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), nullable=False)
+    project_id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), nullable=False)
+    return_id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), nullable=False)
+    sku_id: Mapped[uuid.UUID | None] = mapped_column(UUID(as_uuid=True))
+    sku_code: Mapped[str | None] = mapped_column(Text)
+    external_item_id: Mapped[str | None] = mapped_column(Text)
+    quantity: Mapped[int] = mapped_column(Integer, nullable=False, default=1)
+    variant: Mapped[str | None] = mapped_column(Text)
+    size: Mapped[str | None] = mapped_column(Text)
+    customer_reason: Mapped[str | None] = mapped_column(Text)
+    return_reason_code: Mapped[str | None] = mapped_column(Text)
+    reason_category: Mapped[str | None] = mapped_column(Text)
+    defect_code: Mapped[str | None] = mapped_column(Text)
+    qa_confirmed_defect_code: Mapped[str | None] = mapped_column(Text)
+    item_status: Mapped[str] = mapped_column(Text, nullable=False, default="received")
+    feedback_id: Mapped[uuid.UUID | None] = mapped_column(UUID(as_uuid=True))
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=text("now()"))
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=text("now()"))
+
+
+class QaInspection(Base):
+    __tablename__ = "qa_inspections"
+
+    id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True, server_default=text("gen_random_uuid()"))
+    workspace_id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), nullable=False)
+    project_id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), nullable=False)
+    return_item_id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), nullable=False)
+    inspection_status: Mapped[str] = mapped_column(Text, nullable=False, default="pending")
+    inspected_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    qa_result: Mapped[str | None] = mapped_column(Text)
+    confirmed_defect_code: Mapped[str | None] = mapped_column(Text)
+    qa_notes: Mapped[str | None] = mapped_column(Text)
+    disposition: Mapped[str | None] = mapped_column(Text)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=text("now()"))
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=text("now()"))
+
+
+class QaInspectionEvent(Base):
+    __tablename__ = "qa_inspection_events"
+
+    id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True, server_default=text("gen_random_uuid()"))
+    workspace_id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), nullable=False)
+    project_id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), nullable=False)
+    inspection_id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), nullable=False)
+    actor_id: Mapped[uuid.UUID | None] = mapped_column(UUID(as_uuid=True))
+    action: Mapped[str] = mapped_column(Text, nullable=False)
+    before_json: Mapped[dict] = mapped_column(JSONB, nullable=False, default=dict)
+    after_json: Mapped[dict] = mapped_column(JSONB, nullable=False, default=dict)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=text("now()"))
+
+
+class ReturnImportError(Base):
+    __tablename__ = "return_import_errors"
+
+    id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True, server_default=text("gen_random_uuid()"))
+    workspace_id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), nullable=False)
+    project_id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), nullable=False)
+    import_batch_id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), nullable=False)
+    row_number: Mapped[int | None] = mapped_column(Integer)
+    external_return_id: Mapped[str | None] = mapped_column(Text)
+    error_code: Mapped[str] = mapped_column(Text, nullable=False)
+    error_reason: Mapped[str] = mapped_column(Text, nullable=False)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=text("now()"))
 
 
 class TenantThresholdConfig(Base):
@@ -537,6 +566,7 @@ class Observation(Base):
     window_end: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     taxonomy_ver: Mapped[int | None] = mapped_column(Integer)
     dataset_type: Mapped[str] = mapped_column(Text, nullable=False, default="owned")
+    unique_count: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=text("now()"))
     updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=text("now()"))
 
@@ -581,6 +611,49 @@ class ObservationAlias(Base):
     old_obs_id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True)
     new_obs_id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), nullable=False)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=text("now()"))
+
+
+class VoiceRecording(Base):
+    __tablename__ = "voice_recordings"
+
+    id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True, server_default=text("gen_random_uuid()"))
+    workspace_id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), nullable=False)
+    project_id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), nullable=False)
+    source_id: Mapped[uuid.UUID | None] = mapped_column(UUID(as_uuid=True))
+    consent_granted: Mapped[bool] = mapped_column(Boolean, nullable=False)
+    permission_granted: Mapped[bool] = mapped_column(Boolean, nullable=False)
+    consent_evidence_ref: Mapped[str | None] = mapped_column(Text)
+    object_key: Mapped[str | None] = mapped_column(Text)
+    mime_type: Mapped[str | None] = mapped_column(Text)
+    byte_size: Mapped[int | None] = mapped_column(Integer)
+    duration_ms: Mapped[int | None] = mapped_column(Integer)
+    ingestion_mode: Mapped[str] = mapped_column(Text, nullable=False)
+    status: Mapped[str] = mapped_column(Text, nullable=False, default="pending")
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=text("now()"))
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=text("now()"))
+
+
+class VoiceTranscript(Base):
+    __tablename__ = "voice_transcripts"
+
+    workspace_id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True)
+    recording_id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True)
+    seg_idx: Mapped[int] = mapped_column(Integer, primary_key=True)
+    project_id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), nullable=False)
+    spaces_key: Mapped[str | None] = mapped_column(Text)
+    engine: Mapped[str] = mapped_column(Text, nullable=False)
+    start_ms: Mapped[int | None] = mapped_column(Integer)
+    end_ms: Mapped[int | None] = mapped_column(Integer)
+    redacted_text: Mapped[str | None] = mapped_column(Text)
+    quality: Mapped[float | None] = mapped_column(Numeric(5, 4))
+    confidence: Mapped[float | None] = mapped_column(Numeric(5, 4))
+    status: Mapped[str] = mapped_column(Text, nullable=False, default="pending")
+    english_text: Mapped[str | None] = mapped_column(Text)
+    provider: Mapped[str | None] = mapped_column(Text)
+    model: Mapped[str | None] = mapped_column(Text)
+    source_lang: Mapped[str | None] = mapped_column(Text)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=text("now()"))
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=text("now()"))
 
 
 class ObservationRevision(Base):

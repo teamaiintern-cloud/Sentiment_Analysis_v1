@@ -13,11 +13,9 @@ from app.features.sentiment.overrides import apply_aspect_override
 from app.features.sentiment.taxonomy import get_active_taxonomy
 from app.models import (
     AspectLabel,
-    EligibleOrderCohort,
     FeedbackItem,
     FeedbackSource,
     LabelOverride,
-    ProductReturn,
     Theme,
 )
 
@@ -295,67 +293,15 @@ def _driver_rows(aspects: list[dict], theme_id: str, polarity: str, start: datet
     return [{"phrase": display[key], "unique_count": len(ids), "polarity": polarity} for key, ids in ranked]
 
 
-def _owned_return_links(
-    db: Session,
-    workspace_id: UUID,
-    project_id: UUID,
-    feedback_ids: set[UUID],
-) -> int:
-    if not feedback_ids:
-        return 0
-    stmt = select(func.count(func.distinct(ProductReturn.feedback_id))).where(
-        ProductReturn.workspace_id == workspace_id,
-        ProductReturn.project_id == project_id,
-        ProductReturn.dataset_type == "owned",
-        ProductReturn.feedback_id.in_(feedback_ids),
-    )
-    return int(db.scalar(stmt) or 0)
-
-
-def _eligible_order_volume(db: Session, workspace_id: UUID, project_id: UUID, start: datetime, end: datetime) -> int | None:
-    rows = list(
-        db.scalars(
-            select(EligibleOrderCohort).where(
-                EligibleOrderCohort.workspace_id == workspace_id,
-                EligibleOrderCohort.project_id == project_id,
-            )
-        )
-    )
-    if not rows:
-        return None
-    total = 0
-    matched = False
-    for row in rows:
-        cohort_start = row.window_start
-        cohort_end = row.window_end
-        if cohort_start and cohort_start.tzinfo is None:
-            cohort_start = cohort_start.replace(tzinfo=timezone.utc)
-        if cohort_end and cohort_end.tzinfo is None:
-            cohort_end = cohort_end.replace(tzinfo=timezone.utc)
-        if cohort_start and cohort_start > end:
-            continue
-        if cohort_end and cohort_end < start:
-            continue
-        matched = True
-        total += int(row.eligible_orders or 0)
-    return total if matched else None
-
-
 def _cohort_kpis(
-    db: Session,
-    workspace_id: UUID,
-    project_id: UUID,
     *,
     unique_count: int | None,
     split: dict | None,
-    feedback_ids: set[UUID],
     owned_volume: int,
-    eligible_orders: int | None,
     has_labels: bool,
 ) -> dict | None:
     if not has_labels:
         return None
-    return_linked = _owned_return_links(db, workspace_id, project_id, feedback_ids)
     positive = (split or {}).get("positive") or 0
     negative = (split or {}).get("negative") or 0
     denom = unique_count or 0
@@ -363,11 +309,8 @@ def _cohort_kpis(
         "association_only": True,
         "owned_feedback_volume": owned_volume,
         "theme_unique_count": unique_count,
-        "owned_return_linked_count": return_linked,
-        "eligible_orders": eligible_orders,
         "positive_share": None if denom == 0 else round(100.0 * positive / denom, 1),
         "negative_share": None if denom == 0 else round(100.0 * negative / denom, 1),
-        "return_association_rate": None if denom == 0 else round(100.0 * return_linked / denom, 1),
         "dataset_type": "owned",
     }
 
@@ -397,7 +340,6 @@ def list_theme_metrics(
         db, workspace_id, project_id, dataset_type="owned", start=prior_start, end=prior_end
     )
     owned_volume = sql_owned_feedback_volume(db, workspace_id, project_id, start, end)
-    eligible_orders = _eligible_order_volume(db, workspace_id, project_id, start, end)
     rows = []
     for theme in themes:
         current_map = current.get(theme.theme_id, {})
@@ -424,14 +366,9 @@ def list_theme_metrics(
                 "positive_drivers": positive_drivers,
                 "negative_drivers": negative_drivers,
                 "cohort_kpis": _cohort_kpis(
-                    db,
-                    workspace_id,
-                    project_id,
                     unique_count=unique_count,
                     split=split,
-                    feedback_ids=set(current_map),
                     owned_volume=owned_volume,
-                    eligible_orders=eligible_orders,
                     has_labels=has_labels,
                 ),
                 **metrics,

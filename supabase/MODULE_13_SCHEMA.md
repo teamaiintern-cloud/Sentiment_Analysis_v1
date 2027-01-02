@@ -422,42 +422,9 @@ Unique natural key: `(project_id, sku, coalesce(variant,''), coalesce(size,''))`
 
 ---
 
-### 13. `public.eligible_order_cohorts` — 13.5 gap fill
+### 13–14. Returns & QA tables — removed
 
-Plan required `eligible_orders` / `eligible_cohort_id` for return-rate math and did **not** name the denominator table.
-
-| Column | Type | Null | Default |
-| --- | --- | --- | --- |
-| `id` | uuid | NO | `gen_random_uuid()` |
-| `workspace_id` / `project_id` | uuid | NO | |
-| `sku` / `variant` / `size` | text | YES | |
-| `cohort_label` | text | YES | |
-| `window_start` / `window_end` | timestamptz | YES | |
-| `eligible_orders` | integer | YES | **no default 0**; missing stays NULL |
-| `created_at` / `updated_at` | timestamptz | NO | `now()` |
-
-Return rate remains `100 * returned_orders / eligible_orders` for identical owned cohort/date windows. If `eligible_orders` is NULL or 0, the application must return NULL, matching the plan.
-
----
-
-### 14. `public.product_returns` — 13.5
-
-Keys: `workspace_id`, `project_id`, `id`.
-
-| Column | Type | Null | Default | Specified? |
-| --- | --- | --- | --- | --- |
-| `id` | uuid | NO | `gen_random_uuid()` | yes |
-| `workspace_id` / `project_id` | uuid | NO | | yes |
-| `catalog_sku_id` | uuid | YES | | added FK to catalog |
-| `sku` / `variant` / `size` / `defect_code` | text | YES | | yes; missing stays NULL |
-| `order_id` | text | YES | | yes |
-| `returned_at` | timestamptz | YES | | yes |
-| `eligible_cohort_id` | uuid | YES | | yes; FK → cohorts |
-| `qa_task_id` | uuid | YES | | yes; nullable Module 16 hook only |
-| `dataset_type` | text | NO | `'owned'` | added; CHECK owned only |
-| `created_at` / `updated_at` | timestamptz | NO | `now()` | added |
-
-RLS: owned project rows only. Competitor private sales/return rates are not stored.
+`public.eligible_order_cohorts`, `public.product_order_cohorts`, `public.product_returns`, and `public.qa_tasks` were dropped by [`backend/migrations/004_drop_returns_qa.sql`](../backend/migrations/004_drop_returns_qa.sql). Competitor isolation is unchanged.
 
 ---
 
@@ -538,19 +505,17 @@ Smoke checks run in a rolled-back transaction:
 
 - upsert on `(project_id, source_id, external_id)` kept one row
 - invalid `dataset_type` rejected
-- competitor `product_returns` rejected
 - invalid transcript engine rejected
 - source revoke set item status `hidden` and deleted FTS documents
-- missing `eligible_orders` remained NULL
 
 ## Dependencies left unimplemented
 
 | Module | Remaining dependency |
 | --- | --- |
 | 12 | May later emit permitted transcripts into Module 13. No Module 12 tables created. |
-| 14 | Will classify stored feedback/return comments. Only `feedback_items.analysis_status` hook exists. No classification/taxonomy tables. |
+| 14 | Will classify stored feedback comments. Only `feedback_items.analysis_status` hook exists. No classification/taxonomy tables. |
 | 15 | Surveys will enter the same intake/PII path. 15.2 will reuse `voice_transcripts`. No survey tables. |
-| 16 | Will read redacted feedback and honor source revocation. `qa_task_id` is nullable only. No Action Center, memory, or graph tables. |
+| 16 | Will read redacted feedback and honor source revocation. No Action Center, memory, or graph tables. |
 | 18 | Owns real RBAC, secrets vault UX, retention, JWT claim minting, and role-removal cascades. Current RLS uses JWT `app_metadata` plus existing `projects.owner_id`. |
 
 ## Objects refused / not invented
